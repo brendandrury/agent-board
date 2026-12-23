@@ -96,3 +96,39 @@ test("ended: a failing hc is said, not shown as none", async () => {
   await r.settle(r.init);
   assert.match(r.text(), /Could not list ended terminals/);
 });
+
+// ---- Ended terminals: what is kept, and a failed lookup.
+const PROMPT = "PROMPT-CANARY", REPORT = "REPORT-CANARY";
+
+test("ended: the command line, screen and status message are not kept, and hiding drops the rest", async () => {
+  const r = roster();
+  const answer = fake.hc;
+  fake.hc = (args) => {
+    const got = answer(args);
+    if (args[0] !== "get") return got;
+    const full = JSON.parse(got.stdout);
+    return { code: 0, stdout: JSON.stringify({ ...full, argv: ["/bin/zsh", "-lic", PROMPT, "codex", "--model", "gpt-6.3-astra"], screen: PROMPT, report: { msg: REPORT }, status: { msg: REPORT }, labels: { ...full.labels, "revive.needs": PROMPT } }) };
+  };
+  await r.press("ro-ended");
+  r.view.sel = "t3";
+  r.view.width = 1400;
+  const kept = () => JSON.stringify([r.view.ended, [...r.view.endedSeen.values()]]);
+  assert.doesNotMatch(kept(), /PROMPT-CANARY|REPORT-CANARY/);
+  assert.doesNotMatch(r.text(), /PROMPT-CANARY|REPORT-CANARY/);
+  assert.match(r.text(), /Astra 6\.3/, "the model is still read from the command line");
+  await r.press("ro-ended");
+  assert.equal(r.view.sel, null, "a hidden row does not stay selected");
+  assert.equal(r.view.ended, null);
+  assert.equal(r.view.endedSeen.size, 0);
+});
+
+test("ended: lookups that fail are said, all or some", async () => {
+  for (const [bad, said] of [[["t2", "t3"], /2 ended terminals could not be read/], [["t3"], /1 ended terminal could not be read/]]) {
+    const r = roster();
+    const answer = fake.hc;
+    fake.hc = (args) => (args[0] === "get" && bad.includes(args[1]) ? { code: 1, stdout: "", stderr: "no" } : answer(args));
+    await r.press("ro-ended");
+    assert.match(r.text(), said);
+    if (bad.length === 1) assert.match(r.text(), /worker-two/);
+  }
+});

@@ -22,6 +22,8 @@
 // It does not publish an agent order: the Agents panel keeps that. The one thing it keeps
 // is whether "Expand all" is on, whether done rows are hidden and whether ended ones are
 // shown, in Herdr's shared state.
+// Titles can be sensitive: History shows them as the client wrote them, and one can quote
+// the conversation.
 // Opens as a popup (`mod.open`) or as a pane (`pane.split {mod}`, `tab.new {mod}`).
 
 import { View, div } from "gpui-kit";
@@ -182,18 +184,31 @@ function historyResume(s) {
   return `cd ${quote(s.resume_cwd)} && ${env}${codex ? "codex resume" : "claude --resume"} ${s.id}`;
 }
 
-// The session ids open in a live terminal, as id -> address: the revive hook's label, or
-// "resume <id>" on the command line.
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+// The session ids open in a live terminal, as id -> address. The revive hook's label says
+// what a terminal has now; "resume <id>" on its command line only what it was started with,
+// so that counts when there is no label.
 function openSessions(list) {
   const open = new Map();
   for (const t of list) {
     if (t.state !== "live") continue;
-    if (t.labels?.["revive.session"]) open.set(t.labels["revive.session"], t.address);
     const argv = Array.isArray(t.foreground?.argv) ? t.foreground.argv : [];
     const at = argv.findIndex((a) => a === "resume" || a === "--resume");
-    if (at >= 0 && typeof argv[at + 1] === "string") open.set(argv[at + 1], t.address);
+    const id = [t.labels?.["revive.session"], at >= 0 ? argv[at + 1] : null].find((v) => SESSION_ID.test(v ?? ""));
+    if (id) open.set(id, t.address);
   }
   return open;
+}
+
+// What an ended row needs from `hc get`. The record also holds the command line (which can
+// hold a prompt), the screen and the status message; none of that is kept.
+function endedRecord(t) {
+  const L = t.labels ?? {};
+  const model = L.model || modelFlag(parseJson(L["revive.flags"]), L["revive.agent"] === "codex") || modelFlag(t.argv);
+  const labels = Object.fromEntries(["name", "role", "task", "where", "revive.agent", "revive.session", "revive.cwd"].filter((k) => typeof L[k] === "string").map((k) => [k, L[k]]));
+  const { address, state, name, title, cwd, parent, reason, exit_code, signal, created_ms, finished_ms } = t;
+  return { address, state, name, title, cwd, parent, reason, exit_code, signal, created_ms, finished_ms, labels: model ? { ...labels, model } : labels };
 }
 
 // The board's sessions file as session id -> what the detail shows. A session the
@@ -340,7 +355,7 @@ const sample = (now) => ({
     { address: "t7", state: "finished", cwd: "/home/kim", finished_ms: now - 60000, reason: "exited", exit_code: 1, labels: {} },
   ],
   history: {
-    leftOut: 1, unreadable: 1,
+    leftOut: 1, unreadable: 1, links: 1,
     sessions: [
       { agent: "claude", profile: ".claude-work", id: "00000000-0000-4000-8000-000000000001", title: "Review the port", cwd: "/home/kim/api", resume_cwd: "/home/kim/api", model: "claude-opus-5-5", branch: "port-loader", auto: false, started: now - 7200000, ended: now - 60000, size: 52000 },
       { agent: "codex", profile: ".codex", id: "00000000-0000-4000-8000-000000000008", title: "", cwd: "", resume_cwd: "", model: "gpt-6.3-astra", branch: "", auto: false, started: now - 90000000, ended: now - 86400000, size: 2400000 },
@@ -387,10 +402,11 @@ export default class Roster extends View {
     this.ended = null;
     this.endedError = null;
     this.endedSeen = new Map();
+    this.endedMissed = 0;
     this.loadingEnded = false;
     // What the history helper found, and when.
     this.sessions = null;
-    this.history = { leftOut: 0, unreadable: 0 };
+    this.history = { leftOut: 0, unreadable: 0, links: 0 };
     this.historyError = null;
     this.reading = false;
     this.readAt = 0;
@@ -465,19 +481,28 @@ export default class Roster extends View {
       if (listed.code !== 0) throw new Error(listed.stderr.trim() || "hc ls failed");
       const gone = JSON.parse(listed.stdout).terminals.filter((t) => t.state !== "live");
       const seen = new Map();
+      let missed = 0;
       await Promise.all(gone.map(async (row) => {
         const key = JSON.stringify(row);
-        let full = this.endedSeen.get(key);
-        if (!full) {
-          const got = await hc(["get", row.address, "--json"]);
-          // Removed since the list was made: leave it out.
-          if (got.code !== 0) return;
-          full = JSON.parse(got.stdout);
+        let kept = this.endedSeen.get(key);
+        if (!kept) {
+          try {
+            const got = await hc(["get", row.address, "--json"]);
+            if (got.code !== 0) throw new Error(got.stderr);
+            const full = JSON.parse(got.stdout);
+            kept = endedRecord(full.terminal ?? full);
+          } catch {
+            missed++;
+            return;
+          }
         }
-        seen.set(key, full.terminal ?? full);
+        seen.set(key, kept);
       }));
+      // Hidden while this was being read: keep nothing.
+      if (shared(SHOW_ENDED) !== true) return this.dropEnded();
       this.endedSeen = seen;
       this.ended = [...seen.values()];
+      this.endedMissed = missed;
       this.endedError = null;
     } catch (e) {
       this.ended = null;
@@ -488,6 +513,13 @@ export default class Roster extends View {
     }
   }
 
+  dropEnded() {
+    this.ended = null;
+    this.endedSeen = new Map();
+    this.endedMissed = 0;
+    this.endedError = null;
+  }
+
   async loadHistory(cx) {
     if (this.reading) return;
     this.reading = true;
@@ -496,7 +528,7 @@ export default class Roster extends View {
     try {
       const got = parseScan(await exec("python3", ["-I", "-c", SCAN_PY], { timeout: 60000 }));
       this.sessions = got.sessions;
-      this.history = { leftOut: got.leftOut, unreadable: got.unreadable };
+      this.history = { leftOut: got.leftOut, unreadable: got.unreadable, links: got.links };
       this.readAt = Date.now();
     } catch (e) {
       this.historyError = String(e?.message ?? e);
@@ -584,10 +616,12 @@ export default class Roster extends View {
         size: s.size,
         live,
         gone: Boolean(s.gone),
+        filed: Boolean(s.resume_cwd),
         // Resuming a session that is open elsewhere would have two agents writing one record.
         resume: live ? "" : historyResume(s),
         resumeWhy: live ? "" : historyBlocked(s),
-        recent: !live && now - s.ended < 10 * 60000,
+        // The file's own time, which moves even when the newest record was not sampled.
+        recent: !live && now - (s.written ?? s.ended) < 10 * 60000,
       };
     });
     return { rows, hidden, total, matched: found.length, pages };
@@ -741,6 +775,8 @@ export default class Roster extends View {
     // Under the checker, with no terminals at all, sample ended rows and history are drawn too.
     const demo = probing && !terminals().length;
     const showEnded = shared(SHOW_ENDED) === true;
+    // Hidden, here or in another copy: what was read goes too.
+    if (!showEnded && this.ended !== null) this.dropEnded();
     const ended = showEnded || demo ? this.endedRows(demo) : [];
     const endedShown = ended.filter((r) => terms.every((q) => r.hay.includes(q)));
     // A done row that waits on the person stays. The filter does not bring hidden rows back.
@@ -975,7 +1011,11 @@ export default class Roster extends View {
         showEnded ? "Take the finished terminals off the list" : "Also list the finished terminals Herdr still remembers",
         (cx) => {
           setShared(SHOW_ENDED, !showEnded);
-          if (!showEnded) cx.spawn((cx) => this.loadEnded(cx));
+          if (showEnded) {
+            // A hidden row cannot stay selected.
+            if ((this.ended ?? []).some((t) => t.address === this.sel)) this.sel = null;
+            this.dropEnded();
+          } else cx.spawn((cx) => this.loadEnded(cx));
         }))
       .child(toggle("ro-expand", expanded, expanded ? "Collapse all" : "Expand all",
         expanded ? "Close the details under the rows" : "Show what every agent is doing, under its row",
@@ -1001,8 +1041,11 @@ export default class Roster extends View {
     const tall = Math.min(shown.length * px(ROW) + extra, 28 * px(ROW));
     // The line under the list: why it is empty, or how many rows "Hide Done" has taken off it.
     const gone = `${hidden} ${terms.length ? "matching " : ""}done row${hidden === 1 ? "" : "s"} hidden`;
-    const trouble = showEnded && this.endedError ? `Could not list ended terminals: ${this.endedError}`
-      : showEnded && this.ended === null && !demo ? "Listing ended terminals\u2026" : "";
+    const missed = this.endedMissed;
+    const trouble = !showEnded ? ""
+      : this.endedError ? `Could not list ended terminals: ${this.endedError}`
+      : this.ended === null && !demo ? "Listing ended terminals\u2026"
+      : missed ? `${missed} ended terminal${missed === 1 ? "" : "s"} could not be read.` : "";
     const note = !all.length && !shown.length ? "No live terminals."
       : hidden ? (liveShown.length ? `${gone}.` : `Nothing to show: ${gone}.`)
       : !shown.length ? "Nothing matches." : "";
@@ -1011,7 +1054,7 @@ export default class Roster extends View {
     const listed = (el) => el
       .child(head)
       .child(overlay ? list.h(tall) : list.flex_1())
-      .when(Boolean(trouble), (el) => el.child(div().id("ro-trouble").flex_none().px(px(8)).py(px(4)).text_color(this.endedError ? t.blocked : t.dim).child(trouble)))
+      .when(Boolean(trouble), (el) => el.child(div().id("ro-trouble").flex_none().px(px(8)).py(px(4)).text_color(this.endedError || missed ? t.blocked : t.dim).child(trouble)))
       .when(Boolean(note), (el) => el.child(div().id("ro-note").flex_none().px(px(8)).py(px(6)).text_color(t.dim).child(note)))
       .when(hint, (el) => el.child(div().flex_none().px(px(8)).py(px(4)).truncate().text_size(px(10)).text_color(t.dim)
         .child('No role or task labels yet. A session sets its own: hc label "$HC_TERMINAL_ID" role=reviewer task="what it is doing"')));
@@ -1120,7 +1163,7 @@ export default class Roster extends View {
       const button = (id, label, tip, act) => toggle(`${place}-${id}-${r.address}`, false, label, tip, act);
       return framed
         .child(div().w_full().flex_none().whitespace_normal().font_semibold().text_color(t.foreground).child(r.name))
-        .child(div().flex_none().text_color(r.live ? t.working : t.muted).child([r.model, r.live ? `running in ${r.live}` : "not open in any terminal here"].filter(Boolean).join(", ")))
+        .child(div().flex_none().text_color(r.live ? t.working : t.muted).child([r.model, r.live ? `running in ${r.live}` : "no terminal is known to have it open"].filter(Boolean).join(", ")))
         .when(r.recent, (el) => el.child(div().w_full().flex_none().whitespace_normal().text_color(t.blocked).child("Written to in the last ten minutes: it may still be running somewhere.")))
         .child(h_flex().gap(px(6)).items_center().flex_wrap().flex_none().children([
           ...(r.live ? [button("go", "Go to", "Show the terminal that has it open", () => this.go(r))] : []),
@@ -1140,11 +1183,12 @@ export default class Roster extends View {
       : !this.sessions && !demo ? "Reading the session folders\u2026"
       : !view.total && !view.hidden ? "No sessions found."
       : !view.matched ? (view.hidden ? "Nothing matches outside the automated runs." : "Nothing matches.") : "";
-    const { leftOut, unreadable } = demo ? sample(now).history : this.history;
+    const { leftOut, unreadable, links } = demo ? sample(now).history : this.history;
     const asides = [
       view.hidden ? `${view.hidden} automated run${view.hidden === 1 ? "" : "s"} hidden` : "",
       leftOut ? `${leftOut} older left out` : "",
       unreadable ? `${unreadable} file${unreadable === 1 ? "" : "s"} unreadable` : "",
+      links ? `${links} link${links === 1 ? "" : "s"} skipped` : "",
     ].filter(Boolean).join(" \u00b7 ");
     const step = (by) => () => {
       this.page += by;

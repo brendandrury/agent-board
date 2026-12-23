@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 import monitor_launch
 import monitor_role as role
+import overseer_role
 import routing
 import task_workers
 
@@ -271,6 +272,8 @@ def run(db,a,q):
             db.execute("BEGIN IMMEDIATE")
             s=role.status(db,probe=False)
             require(a.slug not in (s["slug"],s["successor"]),"Release the monitor role or nomination first")
+            o=overseer_role.status(db,probe=False)
+            require(a.slug not in (o["holder"],o["successor"]),"Release the overseer role or nomination first")
             require(routing.route_bound(db,a.slug),"No such registered route")
             db.execute("INSERT OR IGNORE INTO aq_retired_routes VALUES(?,?,?)",(a.slug,q.line(a.reason,"reason",700),q.stamp()))
         return {"message":"Mailbox retired. Earlier receipts and pending feedback are unchanged."}

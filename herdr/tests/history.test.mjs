@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, realpathSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, realpathSync, utimesSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { load, context, textOf, find } from "./stubs.mjs";
@@ -54,7 +54,7 @@ function fixture() {
   claude(home, ".claude-work", 6, { title: "Headless classify", entry: "sdk-cli", day: 21 });
   put(home, `.claude-work/projects/${slug(API)}/${id(1)}/subagents/agent-abc.jsonl`, [user(API, 20)]);
   put(home, `.claude-work/projects/${slug(API)}/${id(7)}.jsonl`, [{ type: "mode" }]); // nothing ran
-  put(home, `.claude-work/projects/${slug(API)}/${id(8)}.jsonl`, ["{not json", user(API, 17), "also not"]);
+  put(home, `.claude-work/projects/${slug(API)}/${id(8)}.jsonl`, ["{not json", "also not", user(API, 17)]);
   symlinkSync(join(home, ".claude-work"), join(home, ".claude-alias"));
   rollout(home, ".codex", 11, { day: 18 });
   rollout(home, ".codex-review", 12, { day: 16 });
@@ -76,7 +76,7 @@ function roster(home, { terminals = [], fails = false } = {}) {
   fake.exec = (cmd, args) => {
     ran.push([cmd, args[0], args[1]]);
     if (fails) return { code: 127, stdout: "", stderr: "python3: not found" };
-    return { code: 0, stdout: execFileSync(cmd, args, { env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8", maxBuffer: 8e6 }) };
+    return { code: 0, stdout: execFileSync(cmd, args, { env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8", maxBuffer: 16e6, timeout: 8000 }) };
   };
   fake.clipboard = null;
   const view = new Roster();
@@ -91,7 +91,8 @@ function roster(home, { terminals = [], fails = false } = {}) {
     el.meta.click({ click_count: 1 }, cx);
     for (const task of cx.tasks.splice(0)) await run(task);
   };
-  return { view, draw, press, ran, text: () => textOf(draw()), titles: () => { draw(); return view.visible.map((r) => r.name); } };
+  const open = async () => { await press("ro-mode-history"); draw(); };
+  return { view, open, draw, press, ran, text: () => textOf(draw()), titles: () => { draw(); return view.visible.map((r) => r.name); } };
 }
 
 test("history: nothing is read until History is opened, then by an isolated python", async () => {
@@ -210,4 +211,136 @@ test("history: a folder that has been removed gets no resume line, and says why"
   assert.equal(r.view.visible[0].resume, "");
   assert.match(textOf(d), /its folder no longer exists/);
   assert.equal(find(d, `side-copy-${r.view.visible[0].address}`), null);
+});
+
+// ---- Links, special files, scale and activity. Every file here is made up.
+const project = (profile, cwd = API) => `${profile}/projects/${slug(cwd)}`;
+const names = (r) => r.view.sessions.map((s) => s.title).sort();
+
+test("titles: a conversation summary is never a title or searchable", async () => {
+  const home = fixture();
+  put(home, `${project(".claude-work")}/${id(40)}.jsonl`, [user(API, 25), { type: "summary", summary: "SUMMARY-CANARY what was discussed" }]);
+  const r = roster(home);
+  await r.open();
+  assert.doesNotMatch(JSON.stringify(r.view.sessions) + r.text(), /SUMMARY-CANARY/);
+  assert.equal(r.view.visible[0].name, "(no title)");
+});
+
+test("roots: linked session files, folders and name indexes are left alone and counted", async () => {
+  const home = fixture();
+  const titled = (path, n, title) => put(home, path, [user(API, 26), { type: "ai-title", aiTitle: title }]);
+  titled(`outside/${id(41)}.jsonl`, 41, "OUTSIDE-FILE");
+  symlinkSync(join(home, `outside/${id(41)}.jsonl`), join(home, `${project(".claude-work")}/${id(41)}.jsonl`));
+  titled(`outside/folder/${id(42)}.jsonl`, 42, "OUTSIDE-FOLDER");
+  symlinkSync(join(home, "outside/folder"), join(home, ".claude-work/projects/-linked"));
+  put(home, "outside/index.jsonl", [{ id: id(12), thread_name: "OUTSIDE-INDEX" }]);
+  symlinkSync(join(home, "outside/index.jsonl"), join(home, ".codex-review/session_index.jsonl"));
+  // Memory folders are often links; the scan never reads them, so they are not counted.
+  symlinkSync(join(home, "outside"), join(home, `${project(".claude-work")}/memory`));
+  const r = roster(home);
+  await r.open();
+  assert.deepEqual(names(r).filter((t) => t.startsWith("OUTSIDE")), []);
+  assert.match(r.text(), /3 links skipped/);
+});
+
+test("roots: a special file neither blocks the read nor is listed", async () => {
+  const home = fixture();
+  execFileSync("mkfifo", [join(home, `${project(".claude-work")}/${id(43)}.jsonl`), join(home, ".codex-review/session_index.jsonl")]);
+  const r = roster(home);
+  await r.open();
+  assert.equal(r.view.historyError, null);
+  assert.ok(names(r).includes("Port the loader"));
+  assert.match(r.text(), /2 files unreadable/);
+});
+
+test("unverified: an oversized first line and an all-malformed file are counted, not listed", async () => {
+  const home = fixture();
+  put(home, `.codex/sessions/2026/01/22/rollout-2026-01-22T10-00-00-${id(44)}.jsonl`,
+    [{ type: "session_meta", payload: { id: id(44), cwd: WEB, base_instructions: "x".repeat(1100000) } }]);
+  put(home, `${project(".claude-work")}/${id(45)}.jsonl`, [..."y".repeat(300)].map(() => "{broken".repeat(100)));
+  const r = roster(home);
+  await r.open();
+  r.view.auto = true;
+  r.draw();
+  assert.deepEqual(r.view.visible.filter((x) => x.id === id(44) || x.id === id(45)), []);
+  assert.match(r.text(), /2 files unreadable/);
+});
+
+test("budget: a large folder stays under the output limit, and automated runs do not push out the rest", async () => {
+  const home = join(realpathSync(mkdtempSync(join(tmpdir(), "rh-big-"))), "home");
+  made.push(dirname(home));
+  const wide = "\u8a66".repeat(200);
+  claude(home, ".claude-work", 1, { title: "The only interactive one", day: 1 });
+  for (let n = 100; n < 4100; n++) put(home, `${project(".claude-work")}/${id(n)}.jsonl`, [user(API, 20, { entrypoint: "sdk-cli" }), { type: "ai-title", aiTitle: wide }]);
+  const r = roster(home);
+  let bytes = 0;
+  const run = fake.exec;
+  fake.exec = (cmd, args) => { const got = run(cmd, args); bytes = Buffer.byteLength(got.stdout); return got; };
+  await r.open();
+  assert.equal(r.view.historyError, null);
+  assert.ok(bytes <= 4 * 1024 * 1024, `${bytes} bytes`);
+  assert.deepEqual(r.titles(), ["The only interactive one"]);
+  assert.match(r.text(), /older left out/);
+});
+
+test("profiles: an unfamiliar profile still resumes, by its config folder", async () => {
+  const home = fixture();
+  claude(home, ".claude-unknown", 46, { day: 27 });
+  rollout(home, ".codex-mystery", 47, { day: 26 });
+  const r = roster(home);
+  await r.open();
+  assert.deepEqual(r.view.visible.slice(0, 2).map((x) => [x.id, x.resume]), [
+    [id(46), `cd ${API} && CLAUDE_CONFIG_DIR=/h/.claude-unknown claude --resume ${id(46)}`],
+    [id(47), `cd ${WEB} && CODEX_HOME=/h/.codex-mystery codex resume ${id(47)}`],
+  ]);
+});
+
+test("activity: a final record too big to sample still shows the file as just written", async () => {
+  const home = fixture();
+  const old = user(API, 2, { timestamp: "2020-01-01T00:00:00.000Z" });
+  put(home, `${project(".claude-work")}/${id(48)}.jsonl`, [old, { type: "assistant", cwd: API, timestamp: new Date().toISOString(), message: { model: "claude-opus-5-5", content: "z".repeat(175000) } }]);
+  const r = roster(home);
+  await r.open();
+  const row = r.view.visible[0];
+  assert.equal(row.id, id(48));
+  assert.equal(row.recent, true);
+  assert.ok(Date.now() - row.since < 60000, "age follows the file when its last record was not read");
+});
+
+test("activity: the file's own time warns even when the last record is old", async () => {
+  const home = fixture();
+  put(home, `${project(".claude-work")}/${id(49)}.jsonl`, [user(API, 2)]);
+  const r = roster(home);
+  await r.open();
+  r.view.auto = true;
+  r.draw();
+  const row = r.view.visible.find((x) => x.id === id(49));
+  assert.equal(row.recent, true);
+  assert.equal(new Date(row.since).getUTCDate(), 2);
+});
+
+test("open ids: the terminal's current label wins over its old command line", async () => {
+  const open = [{ address: "t9", state: "live", labels: { "revive.session": id(1) }, foreground: { argv: ["claude", "--resume", id(2)] } }];
+  const r = roster(fixture(), { terminals: open });
+  await r.open();
+  const by = new Map(r.view.visible.map((x) => [x.id, x.live]));
+  assert.equal(by.get(id(1)), "t9");
+  assert.equal(by.get(id(2)), null);
+  r.view.sel = r.view.visible[1].address;
+  assert.match(r.text(), /no terminal is known to have it open/);
+});
+
+test("roots: a link into a folder that cannot be searched does not stop the read", async () => {
+  const home = fixture();
+  mkdirSync(join(home, "locked/inner"), { recursive: true });
+  symlinkSync(join(home, "locked/inner"), join(home, ".claude-work/projects/-locked"));
+  chmodSync(join(home, "locked"), 0);
+  try {
+    const r = roster(home);
+    await r.open();
+    assert.equal(r.view.historyError, null);
+    assert.ok(names(r).includes("Port the loader"));
+  } finally {
+    chmodSync(join(home, "locked"), 0o755);
+  }
 });

@@ -202,9 +202,12 @@ under `~/.claude*/projects`, `~/.codex*/sessions` and `~/.codex*/archived_sessio
 up to 1 MiB of a Codex file's first line, and Codex's `session_index.jsonl`. It
 writes nothing. The pane gets metadata, meaning ids, models, folders, branches,
 times, sizes and a title, but not your prompts or the replies. The title can
-be one you set, the title or summary Claude Code writes for a session, or Codex's
-thread name. Those last three are generated from the conversation, so a title
-can say what the session was about.
+be one you set, the title Claude Code generates for a session, or Codex's thread
+name. The last two are generated from the conversation, so a title can say what
+the session was about. A whole profile folder may itself be a link (such as
+`~/.claude-work` pointing elsewhere); History reads it once, under one name.
+Links inside a profile, to session files, project folders or Codex's name index,
+aren't followed, and the footer counts them.
 
 ## Using it
 

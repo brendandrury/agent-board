@@ -72,6 +72,38 @@ class StoreTests(unittest.TestCase):
         with patch.object(q.routing,"can_receive",return_value=True), self.assertRaisesRegex(ValueError,"already answered"):
             q.stream_editors.retire_ask(self.db,a,q,self.home)
         self.assertEqual(self.row()["asks"][0]["status"],"answered")
+    def events(self):
+        return [tuple(x) for x in self.db.execute("SELECT * FROM events ORDER BY id")]
+
+    def test_withdraw_never_replaces_an_answer_and_repeats_are_no_ops(self):
+        with self.db:
+            r=q.get(self.db,"speech");r["origin"]="tester";q.put(self.db,r)
+        with patch.object(q.routing,"can_receive",return_value=True):
+            first=q.withdraw(self.db,"speech","clearance","No longer needed")
+            before=self.events()
+            again=q.withdraw(self.db,"speech","clearance","Again")
+            self.assertEqual((again["id"],again["status"],self.events()),(first["id"],"withdrawn",before))
+        self.assertEqual(self.row()["asks"][0]["status"],"withdrawn")
+
+    def test_withdraw_and_supersede_refuse_an_answered_ask(self):
+        with self.db:
+            q.event(self.db,"speech","decision_answer","Recorded decision","clearance","monitor")
+        before=self.events()
+        with patch.object(q.routing,"can_receive",return_value=True), patch.object(q,"HOME",self.home):
+            with self.assertRaisesRegex(ValueError,"already answered"):
+                q.withdraw(self.db,"speech","clearance","Too late")
+            # The seed stream is imported (origin unassigned) and "tester" has no route: supersede's own gate passes.
+            with self.assertRaisesRegex(ValueError,"already answered"):
+                q.supersede(self.db,"speech","clearance","Replaced","fixer","wt/evidence.md")
+        self.assertEqual(self.events(),before)
+        self.assertEqual(self.row()["asks"][0]["status"],"answered")
+
+    def test_supersede_still_works_on_an_open_imported_ask(self):
+        with patch.object(q.routing,"can_receive",return_value=True), patch.object(q,"HOME",self.home):
+            rec=q.supersede(self.db,"speech","clearance","Replaced by the new plan","fixer","wt/evidence.md")
+            self.assertEqual(q.supersede(self.db,"speech","clearance","Twice","fixer","wt/evidence.md")["id"],rec["id"])
+        self.assertEqual(self.row()["asks"][0]["status"],"withdrawn")
+
     def respond(self,kind="reply",aid="clearance",text="Not this week"):
         return q.send(self.db,kind,"speech",aid,text,self.home)
     def start_monitor(self):

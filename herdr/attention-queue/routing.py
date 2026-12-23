@@ -36,6 +36,9 @@ from typing import NamedTuple
 NOTICE = (": Tasks and Asks has a saved reply for your registered inbox. Read with "
           "/usr/bin/python3 ~/.config/herdr-app/mods/attention-queue/queue_cli.py inbox")
 MONITOR_NOTICE = ": Tasks and Asks mail. At your next stopping point run aq monitor check."
+OVERSEER_NOTICE = (": Overseer mail is waiting. At your next stopping point run "
+                   "/usr/bin/python3 ~/.config/herdr-app/mods/attention-queue/queue_cli.py overseer status, "
+                   "then overseer inbox if you are on duty")
 _TERM = re.compile(r"t[0-9a-z]{1,14}\Z")
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 _SHELLS = {"sh", "bash", "zsh", "fish", "dash"}
@@ -396,7 +399,7 @@ def _probe_health(target):
 
 def notify_route(conn, slug, event_id, notice=NOTICE, *, still_current=None):
     """At most one hc call per invocation; caller should invoke once per event."""
-    if notice not in (NOTICE, MONITOR_NOTICE):
+    if notice not in (NOTICE, MONITOR_NOTICE, OVERSEER_NOTICE):
         raise ValueError("Only a fixed local inbox notice may be sent")
     if route_retired(conn, slug):
         return "held", "Recipient mailbox is retired; no wake sent."

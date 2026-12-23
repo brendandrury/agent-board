@@ -49,3 +49,8 @@ test("model: -m on another program is not a model", () => {
   assert.equal(model({ foreground: { name: "git", argv: ["git", "commit", "-m", "fix codex"] } }), null);
   assert.equal(model({ argv: ["/bin/zsh", "-m", "codex"] }), null);
 });
+
+test("resume: any Claude model gets the plain claude --resume line", () => {
+  const { row } = rowsFor(claude({ model: "claude-haiku-4-5", "revive.cwd": "/h/api" }));
+  assert.equal(row.resume, `cd /h/api && claude --resume ${ID}`);
+});

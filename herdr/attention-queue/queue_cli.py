@@ -12,6 +12,7 @@ from pathlib import Path
 
 import routing
 import monitor_role
+import overseer_role
 import monitor_commands as monitor
 import task_workers
 import stream_editors
@@ -162,6 +163,7 @@ def connect(store=STATE, seed=HERE / "seed.json", home=HOME):
     """)
     routing.init_routes(db)
     monitor_role.init_role(db)
+    overseer_role.init(db)
     monitor.init(db)
     stream_editors.init(db)
     task_workers.init(db)
@@ -432,11 +434,56 @@ def receive(db, eid=None, text=None):
     return {"message": "Follow-up added to the original item." if text is not None else "Receipt acknowledged."}
 
 
+def withdrawal_gate(db, stream, aid):
+    """Inside the caller's write transaction: None if this ask may be withdrawn,
+    else the receipt to return. An answer is never replaced; a repeat is a no-op."""
+    trail = list(db.execute("SELECT * FROM events WHERE stream=? AND ask=? ORDER BY id", (stream, aid)))
+    status = ask_status(trail, aid)
+    if status == "withdrawn":
+        last = next(e for e in reversed(trail) if e["kind"] == "withdraw" and e["delivery"] != "unrouted")
+        return {"message": "Already withdrawn; nothing changed.", "id": last["id"], "status": status}
+    check(status in ("open", "clarifying", "awaiting_monitor"),
+          "This ask is already answered; its history stays unchanged")
+    return None
+
+
+def withdraw(db, stream, aid, reason):
+    reason = line(reason, "withdrawal reason")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        r = get(db, stream)
+        a = next((a for a in r["asks"] if a["id"] == aid), None)
+        check(a and routing.can_receive(db, a["origin"]), "Only the initiating session can withdraw this ask")
+        done = withdrawal_gate(db, r["id"], aid)
+        if done: return done
+        eid = event(db, r["id"], "withdraw", reason, a["id"], a["origin"])
+    return {"message": "Ask withdrawn; stream remains tracked.", "id": eid, "status": "withdrawn"}
+
+
+def supersede(db, stream, aid, reason, actor, source):
+    reason = line(reason, "reason")
+    check(routing.can_receive(db, actor), "Record a correction from a registered agent session")
+    sha = digest(source, HOME)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        r = get(db, stream)
+        a = next((a for a in r["asks"] if a["id"] == aid), None)
+        check(r["origin"] == UNBOUND and a and not bound(db, a["origin"]),
+              "Only an imported ask with no enrolled recipient may be superseded this way")
+        done = withdrawal_gate(db, r["id"], aid)
+        if done: return done
+        eid = event(db, r["id"], "withdraw", f"Superseded, not answered: {reason} · ~/{source} · {sha[:12]}",
+                    a["id"], actor)
+    return {"message": "Unowned legacy ask superseded; reason and evidence retained. No approval or message sent.",
+            "id": eid, "status": "withdrawn"}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("view"); sub.add_parser("inbox")
     monitor.parsers(sub)
+    overseer_role.parsers(sub)
     task_workers.parsers(sub)
     stream_editors.parsers(sub)
     c=sub.add_parser("urgency",help="Set a passive visual flag on a stream (-) or a specific ask")
@@ -479,6 +526,7 @@ def main():
     try:
         cmd = args.cmd
         if cmd == "view": return view(db)
+        if cmd == "overseer": return overseer_role.run(db,args)
         if cmd == "urgency": return urgency(db,args.stream,args.ask,args.setting,args.reason,args.actor,args.generation)
         if cmd in ("worker","recurring"): return task_workers.run(db,args,sys.modules[__name__])
         if cmd == "editor": return stream_editors.run(db,args,sys.modules[__name__])
@@ -514,28 +562,8 @@ def main():
         if cmd == "inbox": return receive(db)
         if cmd == "ack": return receive(db, args.id)
         if cmd == "followup": return receive(db, args.id, args.text)
-        if cmd == "withdraw":
-            reason = line(args.reason, "withdrawal reason")
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                r = get(db,args.stream)
-                a = next((a for a in r["asks"] if a["id"] == args.ask),None)
-                check(a and routing.can_receive(db,a["origin"]), "Only the initiating session can withdraw this ask")
-                event(db,r["id"],"withdraw",reason,a["id"],a["origin"])
-            return {"message":"Ask withdrawn; stream remains tracked."}
-        if cmd == "supersede":
-            reason=line(args.reason,"reason")
-            check(routing.can_receive(db,args.actor), "Record a correction from a registered agent session")
-            sha=digest(args.source,HOME)
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                r=get(db,args.stream)
-                a=next((a for a in r["asks"] if a["id"] == args.ask),None)
-                check(r["origin"] == UNBOUND and a and not bound(db,a["origin"]),
-                      "Only an imported ask with no enrolled recipient may be superseded this way")
-                event(db,r["id"],"withdraw",f"Superseded, not answered: {reason} · ~/{args.source} · {sha[:12]}",
-                      a["id"],args.actor)
-            return {"message":"Unowned legacy ask superseded; reason and evidence retained. No approval or message sent."}
+        if cmd == "withdraw": return withdraw(db,args.stream,args.ask,args.reason)
+        if cmd == "supersede": return supersede(db,args.stream,args.ask,args.reason,args.actor,args.source)
     finally:
         db.close()
 

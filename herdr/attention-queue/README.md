@@ -4,7 +4,7 @@ library: review
 
 **Start with [WORKFLOW.md](WORKFLOW.md)** for who files, who receives the reply, and how to reconcile an old ask. Only fresh open decisions with a registered return mailbox belong in **Needs a response**; other candidates are **Owner pickup**, not work for you.
 
-**Installer compatibility:** this release uses a v2 install marker because older helpers cannot display some current mail. The installer upgrades recognized v1 installations after the staged build passes its check, without modifying the queue database. It does not leave a v1 marker. Older installers will refuse this directory; do not recreate an older marker to force an update. Bump the marker again if a future release would make earlier readers silently hide correspondence.
+**Installer compatibility:** this release uses a v3 install marker (v2 for attributed monitor mail, v3 for the overseer mailbox) because older helpers cannot display some current mail. The installer upgrades recognized v1 and v2 installations after the staged build passes its check, without modifying the queue database. It does not leave a v1 or v2 marker. Older installers will refuse this directory; do not recreate an older marker to force an update. Bump the marker again if a future release would make earlier readers silently hide correspondence.
 
 **Spawn uses the tier you picked.** If the launcher configuration changes after selection, choose again. The pane won't silently launch the updated model or retry. If `hc` isn't in `~/.local/bin`, launching needs an [explicit executable path](MONITOR-API.md#explicit-task-workers) shared by the pane and agents; `PATH` alone isn't enough. Running sessions are unchanged.
 
@@ -57,6 +57,8 @@ There is no ambient listener that interprets arbitrary speech. The agent you tel
 **When responsibility changes, the agents can update the row.** Any registered agent can run `aq editor reassign STREAM [STREAM ...] --from PREVIOUS --to SUCCESSOR --as ME --reason 'What changed'`. Name yourself as successor if you are picking up the role. Use it for a real shift change, retired owner or agreed correction, not just because another agent hasn't replied. Choose the rows that actually followed the role; leave unrelated work alone. No monitor, operator click, or acceptance required. The pane shows who changed it and why. Only the report editor moves: asks, mail, owner labels, worker slots and approvals stay put.
 
 **When you want agreement first:** use `track --editor THEIR-REGISTERED-SLUG` on first filing, or `aq editor offer STREAM NEXT --as CURRENT --revision N` for an existing row. The target can accept it from its own session. Offers are useful when ownership is unsettled, not a requirement for routine succession.
+
+**Sending to the overseer:** `aq overseer send 'row: what happened'` reaches whoever is on duty, or is saved when nobody is. Use it in briefs instead of a terminal address. Taking, handing over and leaving the role are in [OVERSEER-API.md](OVERSEER-API.md).
 
 ## Urgency and task assignment
 
