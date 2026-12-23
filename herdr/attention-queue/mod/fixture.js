@@ -8,7 +8,7 @@ export function fixture() {
     fresh: "current", revisit: null, due: false, origin: "North", originBound: true, urgent:false, asks: [], events: []
   };
   return {day, coverage: "Render fixtures only.", monitor: {state:"vacant",holder:null,generation:2,lastSeen:null,pending:1,successor:null,recoverable:false,
-    tiers:[{id:"small",label:"Small",available:true},{id:"large",label:"Large",available:false}]}, streams: [
+    tiers:[{id:"small",label:"Small",available:true,configRevision:"a".repeat(64)},{id:"large",label:"Large",available:false,configRevision:"b".repeat(64)}]}, streams: [
     {...base, editor:{editor:"North",offer:{to:"East"}},worker:{state:"assigned",kind:"reviewer",unassigned:false,available:true,revision:2,reservation:null,terminal:null,holder:null,tier:null,
       recurring:{days:7,source:"wt/example.out/REVIEW-BRIEF.md",nextDue:"2026-12-29",valid:true,verifiedAt:base.checked}}, asks: [
       {id:"format",text:"Use the short notebook?",without:"The editor keeps the current outline.",origin:"North",originBound:true,status:"open",urgent:true},

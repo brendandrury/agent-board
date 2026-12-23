@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import time
 from typing import NamedTuple
@@ -34,8 +35,7 @@ from typing import NamedTuple
 
 NOTICE = (": Tasks and Asks has a saved reply for your registered inbox. Read with "
           "/usr/bin/python3 ~/.config/herdr-app/mods/attention-queue/queue_cli.py inbox")
-MONITOR_NOTICE = (": Tasks and Asks has pending monitor mail. Check your monitor inbox with "
-                  "/usr/bin/python3 ~/.config/herdr-app/mods/attention-queue/queue_cli.py monitor inbox")
+MONITOR_NOTICE = ": Tasks and Asks mail. At your next stopping point run aq monitor check."
 _TERM = re.compile(r"t[0-9a-z]{1,14}\Z")
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 _SHELLS = {"sh", "bash", "zsh", "fish", "dash"}
@@ -98,12 +98,57 @@ def route_retired(conn, slug):
     return conn.execute("SELECT 1 FROM aq_retired_routes WHERE slug=?", (slug,)).fetchone() is not None
 
 
-def _hc():
-    bundled = Path.home() / ".local/bin/hc"  # where Herdr's installer puts it by default
-    exe = str(bundled) if bundled.is_file() and os.access(bundled, os.X_OK) else shutil.which("hc")
-    if not exe:
-        raise _Unavailable("Herdr CLI unavailable")
-    return exe
+_HC_PIN = ".config/herdr-attention-queue/hc-path"
+_PIN_INVALID = ("Invalid hc pin: ~/" + _HC_PIN + " must be an operator-owned 0600 regular "
+                "file with one absolute path to an installed executable")
+
+
+def _pinned_hc(pin):
+    # A pin is a literal installation path, not shell syntax, a command line,
+    # or a checksum. Never echo the content or execute a program to discover it.
+    try:
+        fd = os.open(pin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _Unavailable(_PIN_INVALID) from None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600):
+            raise _Unavailable(_PIN_INVALID)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(4097)
+        line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
+        path = line.decode("utf-8")
+        if (len(raw) > 4096 or not path.isprintable() or not os.path.isabs(path)
+                or not os.path.isfile(path) or not os.access(path, os.X_OK)):
+            raise _Unavailable(_PIN_INVALID)
+        return path
+    except (OSError, UnicodeError):
+        raise _Unavailable(_PIN_INVALID) from None
+    finally:
+        os.close(fd)
+
+
+def _hc(*, stable=False):
+    """Resolve per invocation. Launchers and later independent helpers must
+    see the same installation even when the child starts with a minimal PATH.
+    """
+    home = Path.home()
+    pinned = _pinned_hc(home / _HC_PIN)
+    if pinned is not None:
+        return pinned
+    bundled = home / ".local/bin/hc"  # where Herdr's installer puts it by default
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
+    if stable:
+        raise _Unavailable("Launch requires a stable Herdr CLI: put its absolute executable path "
+                           "in ~/" + _HC_PIN + " (0600), or install hc in ~/.local/bin")
+    exe = shutil.which("hc")
+    if exe:
+        return exe
+    raise _Unavailable("Herdr CLI unavailable")
 
 
 def _capture(argv, deadline):
@@ -349,7 +394,7 @@ def _probe_health(target):
     return "unknown"
 
 
-def notify_route(conn, slug, event_id, notice=NOTICE):
+def notify_route(conn, slug, event_id, notice=NOTICE, *, still_current=None):
     """At most one hc call per invocation; caller should invoke once per event."""
     if notice not in (NOTICE, MONITOR_NOTICE):
         raise ValueError("Only a fixed local inbox notice may be sent")
@@ -374,6 +419,8 @@ def notify_route(conn, slug, event_id, notice=NOTICE):
     # paste/enter, or direct PTY writes. Initial ':' is a shell no-op.
     if route_retired(conn, slug):
         return "held", "Recipient mailbox retired during verification; no wake sent."
+    if still_current is not None and not still_current():
+        return "held", "Monitor already checked or changed; no wake sent."
     try:
         proc = subprocess.run(args + [target.terminal, notice], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4.5)

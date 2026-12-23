@@ -1,5 +1,6 @@
 """Local monitor intake, disposition ledger, and fenced CLI. No ambient ingestion."""
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -22,6 +23,46 @@ def init(db):
         generation INTEGER NOT NULL, target TEXT, reason TEXT NOT NULL, excerpt TEXT, final INTEGER NOT NULL,
         resolution TEXT NOT NULL, delivery_id INTEGER REFERENCES events(id), at TEXT NOT NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS aq_item_actions ON aq_dispositions(item,seq)")
+    db.execute("""CREATE TABLE IF NOT EXISTS aq_monitor_reads(generation INTEGER PRIMARY KEY,
+        checked REAL,busy INTEGER NOT NULL DEFAULT 0,last_attempt REAL,notice_item INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS aq_monitor_wake_policy(id INTEGER PRIMARY KEY CHECK(id=1),
+        minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS aq_agent_mail(item INTEGER PRIMARY KEY REFERENCES aq_feedback(id),
+        sender TEXT NOT NULL)""")
+
+
+def wake_delay(db):
+    row=db.execute("SELECT minutes FROM aq_monitor_wake_policy WHERE id=1").fetchone()
+    return row[0] if row else 15
+
+
+def record_read(db,g):
+    # An empty tail page is not an empty inbox. Delivery receipts are not
+    # actionable monitor mail. Neither pane refresh nor successor preview calls this.
+    busy=bool(db.execute("""SELECT 1 FROM aq_feedback f JOIN events e ON e.id=f.id
+                         WHERE e.delivery='monitor_pending' LIMIT 1""").fetchone())
+    db.execute("""INSERT INTO aq_monitor_reads(generation,checked,busy) VALUES(?,?,?)
+        ON CONFLICT(generation) DO UPDATE SET checked=excluded.checked,busy=excluded.busy,
+        notice_item=NULL,last_attempt=NULL""",(g,time.time(),int(busy)))
+    return busy
+
+
+def reserve_notice(db,slot,eid):
+    if not slot["slug"]: return False
+    g=slot["generation"]; now=time.time(); delay=60*wake_delay(db)
+    row=db.execute("SELECT checked,busy,last_attempt FROM aq_monitor_reads WHERE generation=?",(g,)).fetchone()
+    if row and ((row[1] and now-row[0]<delay) or (row[2] is not None and now-row[2]<delay)):
+        return False
+    db.execute("""INSERT INTO aq_monitor_reads(generation,last_attempt,notice_item) VALUES(?,?,?)
+        ON CONFLICT(generation) DO UPDATE SET last_attempt=excluded.last_attempt,notice_item=excluded.notice_item""",
+        (g,now,eid))
+    return True
+
+
+def notice_current(db,slot,eid):
+    return bool(db.execute("""SELECT 1 FROM aq_monitor_role m JOIN aq_monitor_reads r ON m.generation=r.generation
+        JOIN events e ON e.id=r.notice_item WHERE m.id=1 AND m.slug=? AND m.generation=?
+        AND r.notice_item=? AND e.delivery='monitor_pending'""",(slot["slug"],slot["generation"],eid)).fetchone())
 
 
 def retired(db,slug):
@@ -39,16 +80,22 @@ def attach_receipts(db,events):
         if not e["kind"].startswith("feedback_"):
             continue
         history=actions(db,e["id"])
+        sender=db.execute("SELECT sender FROM aq_agent_mail WHERE item=?",(e["id"],)).fetchone()
+        if sender: e["sender"]=sender[0]
         e["receipt"]=dict(history[-1] if history else {},state=e["delivery"].removeprefix("monitor_"))
         e["receipt"]["actions"]=history
 
 
 def panel(db):
     slot=role.status(db)
+    read=db.execute("SELECT checked,busy FROM aq_monitor_reads WHERE generation=?",(slot["generation"],)).fetchone()
     health=slot["health"]
     state=("starting" if slot["reservation"] else "vacant") if not slot["slug"] else (
         "dead" if health=="gone" else "stale" if slot["stale"] else "running" if health=="live" else "unknown")
     return dict(state=state,holder=slot["slug"],generation=slot["generation"],roleHealth=health,
+                lastInboxCheck=datetime.fromtimestamp(read[0],timezone.utc).isoformat() if read and read[0] is not None else None,
+                lastInboxResult=("nonempty" if read[1] else "empty") if read and read[0] is not None else None,
+                wakeDelayMinutes=wake_delay(db),
                 lastSeen=datetime.fromtimestamp(slot["heartbeat"],timezone.utc).isoformat() if slot["heartbeat"] else None,
                 pending=db.execute("SELECT COUNT(*) FROM aq_feedback f JOIN events e ON e.id=f.id WHERE e.delivery='monitor_pending'").fetchone()[0],
                 successor=slot["successor"],reservation=slot["reservation"],launch=slot["launch_terminal"],
@@ -56,7 +103,8 @@ def panel(db):
 
 
 def pending(db,after=0):
-    rows=db.execute("""SELECT e.*,f.mode,f.context,s.data FROM aq_feedback f JOIN events e ON e.id=f.id
+    rows=db.execute("""SELECT e.*,f.mode,f.context,s.data,am.sender FROM aq_feedback f JOIN events e ON e.id=f.id
+        LEFT JOIN aq_agent_mail am ON am.item=f.id
         JOIN streams s ON e.stream=s.id WHERE e.delivery='monitor_pending' AND e.id>? ORDER BY e.id LIMIT 51""",(after,)).fetchall()
     items=[]
     for row in rows[:50]:
@@ -104,10 +152,12 @@ def handle(db,q,a,home=None):
     home=home or q.HOME
     reason=q.line(a.reason,"routing reason",700)
     routing_action=a.action in ("forward","overseer")
+    responding=a.action=="respond"
     target=q.word(a.to,"target mailbox") if routing_action else None
     require(a.resolve in ("keep","answer","clarify"),"Invalid resolution")
-    require(routing_action or not (a.to or a.excerpt is not None or a.more or a.eligible_target),"Only a routed action has a target or excerpt")
-    require(not routing_action or a.eligible_target,"Verify the actual recipient and its content/retention eligibility first")
+    require(routing_action or not (a.to or a.excerpt is not None or a.more or (a.eligible_target and not responding)),"Only a routed action has an explicit target or excerpt")
+    require(not (routing_action or responding) or a.eligible_target,"Verify the actual recipient and its content/retention eligibility first")
+    require(not responding or a.resolve=="keep","Replying to an agent does not resolve a decision")
     require(not a.more or (a.excerpt and a.resolve=="keep"),"Partial handling requires an exact excerpt and keeps the ask open")
     require(a.action!="question" or a.resolve=="keep","A follow-up question is not an answer")
     consequence=getattr(a,"without",None)
@@ -125,7 +175,7 @@ def handle(db,q,a,home=None):
         prior=list(db.execute("SELECT * FROM events WHERE stream=? AND ask=? ORDER BY id",(item["stream"],item["ask"])))
         if a.resolve!="keep":
             ask=next((x for x in stream["asks"] if x["id"]==item["ask"]),None)
-            require(ask and item["kind"]!="feedback_note" and
+            require(ask and item["kind"] in ("feedback_reply","feedback_clarify") and
                     (is_monitor_question(prior,item["ask"]) or (stream["state"]!="complete" and
                      q.fresh(stream,now,home)=="current" and stream["sha256"]==json.loads(item["context"])["sha256"]))
                     and q.ask_status(prior,item["ask"]) in ("open","awaiting_monitor","clarifying"),
@@ -134,6 +184,13 @@ def handle(db,q,a,home=None):
                     "Clarifying requires a final forward of a clarification request")
             require(a.resolve!="answer" or item["mode"]=="reply","A request for clarification is not an answer")
         delivery_id=None
+        if responding:
+            sender=db.execute("SELECT sender FROM aq_agent_mail WHERE item=?",(a.id,)).fetchone()
+            require(sender,"Respond is only for an attributed agent message")
+            target=sender[0]
+            require(target!=a.actor and routing.route_bound(db,target) and not retired(db,target)
+                    and routing.route_health(db,target)=="live","Sender is unavailable; reply not delivered")
+            delivery_id=q.event(db,item["stream"],"monitor_response",reason,item["ask"],target,"queued",parent=a.id)
         if routing_action:
             require(target!=a.actor and routing.route_bound(db,target) and not retired(db,target)
                     and routing.route_health(db,target)=="live","Target is retired, unavailable or not a verified live recipient; still pending")
@@ -154,9 +211,9 @@ def handle(db,q,a,home=None):
             q.event(db,item["stream"],"decision_"+a.resolve,reason,item["ask"],a.actor,parent=delivery_id or a.id)
         db.execute("""INSERT INTO aq_dispositions(item,action,actor,generation,target,reason,excerpt,final,resolution,delivery_id,at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)""",(a.id,a.action,a.actor,a.generation,target,reason,a.excerpt,int(not a.more),a.resolve,delivery_id,q.stamp()))
-        state="pending" if a.more else {"file":"filed","question":"question","forward":"routed","overseer":"routed"}[a.action]
+        state="pending" if a.more else {"file":"filed","question":"question","forward":"routed","overseer":"routed","respond":"routed"}[a.action]
         db.execute("UPDATE events SET delivery=? WHERE id=?",("monitor_"+state,a.id))
-    if delivery_id:
+    if delivery_id and not responding:
         # An interrupted process here leaves a readable durable mailbox message.
         # Never replay the send. Wake failure is distinct from acknowledged receipt.
         try:
@@ -177,25 +234,30 @@ def parsers(sub):
     retire.add_argument("slug"); retire.add_argument("--reason",required=True); retire.add_argument("--confirm",action="store_true",required=True)
     p=sub.add_parser("monitor").add_subparsers(dest="op",required=True)
     p.add_parser("status")
-    for op in ("register","inbox","outstanding","routes","heartbeat","handoff","withdraw-nomination","preview","accept","leave","recover","cancel-launch","spawn","handle","reopen","note"):
+    c=p.add_parser("wake-delay");c.add_argument("minutes",nargs="?",type=int)
+    c=p.add_parser("message");c.add_argument("stream");c.add_argument("text");c.add_argument("--as",dest="actor",required=True)
+    c.add_argument("--ask",default="-");c.add_argument("--parent",type=int)
+    for op in ("register","inbox","check","outstanding","routes","heartbeat","handoff","withdraw-nomination","preview","accept","leave","recover","cancel-launch","spawn","handle","reopen","note"):
         c=p.add_parser(op)
-        c.add_argument("--generation",type=int,required=op!="inbox")
+        c.add_argument("--generation",type=int,required=op not in ("inbox","check"))
         if op in ("register","preview","accept","handoff"): c.add_argument("slug")
         if op in ("register","preview"):
             c.add_argument("--terminal")
             c.add_argument("--eligible",action="store_true",required=True)
-        if op in ("routes","heartbeat","handoff","withdraw-nomination","leave","handle","inbox","outstanding","reopen","spawn","note"):
-            c.add_argument("--as",dest="actor",required=op not in ("inbox","spawn"))
-        if op in ("inbox","outstanding"): c.add_argument("--after",type=int,default=0)
+        if op in ("routes","heartbeat","handoff","withdraw-nomination","leave","handle","inbox","check","outstanding","reopen","spawn","note"):
+            c.add_argument("--as",dest="actor",required=op not in ("inbox","check","spawn"))
+        if op in ("inbox","check","outstanding"): c.add_argument("--after",type=int,default=0)
         if op=="note": c.add_argument("stream"); c.add_argument("text")
         if op=="reopen":
             c.add_argument("id",type=int); c.add_argument("--reason",required=True)
             c.add_argument("--confirm",action="store_true",required=True)
-        if op=="spawn": c.add_argument("tier")
+        if op=="spawn":
+            c.add_argument("tier")
+            c.add_argument("--config-revision",required=True,help="configRevision of the tier you selected")
         if op in ("recover","cancel-launch"): c.add_argument("--confirm",action="store_true",required=True)
         if op=="cancel-launch": c.add_argument("--reservation",type=int,required=True)
         if op=="handle":
-            c.add_argument("id",type=int); c.add_argument("action",choices=("forward","overseer","file","question"))
+            c.add_argument("id",type=int); c.add_argument("action",choices=("forward","overseer","file","question","respond"))
             c.add_argument("--reason",required=True); c.add_argument("--to"); c.add_argument("--eligible-target",action="store_true")
             c.add_argument("--excerpt"); c.add_argument("--more",action="store_true")
             c.add_argument("--resolve",choices=("keep","answer","clarify"),default="keep")
@@ -214,13 +276,19 @@ def run(db,a,q):
         return {"message":"Mailbox retired. Earlier receipts and pending feedback are unchanged."}
     op=a.op
     if op=="status": return panel(db)
+    if op=="wake-delay":
+        if a.minutes is not None:
+            require(1<=a.minutes<=1440,"Choose a reminder interval from 1 to 1440 minutes")
+            with db: db.execute("INSERT OR REPLACE INTO aq_monitor_wake_policy VALUES(1,?)",(a.minutes,))
+        return dict(minutes=wake_delay(db))
+    if op=="message": return q.send(db,"agent",a.stream,a.ask,a.text,sender=a.actor,parent=a.parent)
     g=a.generation
     if op in ("register","preview","handoff"):
         require(not retired(db,a.slug),"Mailbox retired; use a new, verified session")
     if op=="register":
-        return dict(role.acquire(db,a.slug,g,a.terminal),pickup="Read MONITOR-GUIDANCE.md beside the installed CLI, then monitor inbox. MONITOR-EXAMPLES.md is optional.")
+        return dict(role.acquire(db,a.slug,g,a.terminal),pickup="Read MONITOR-GUIDANCE.md beside the installed CLI, then run aq monitor check for the current inbox.")
     if op=="preview": return role.preview(db,a.slug,g,pending,a.terminal)
-    if op=="accept": return role.accept(db,a.slug,g)
+    if op=="accept": return dict(role.accept(db,a.slug,g),pickup="You are on duty. Run aq monitor check now; preview was a snapshot.")
     if op=="leave": return role.leave(db,a.actor,g)
     if op=="heartbeat": return role.heartbeat(db,a.actor,g)
     if op=="handoff": return role.nominate(db,a.actor,g,a.slug)
@@ -240,23 +308,30 @@ def run(db,a,q):
                 return {"message":"Note already recorded.","id":last["id"]}
             eid=q.event(db,a.stream,"monitor_note",note,origin=a.actor)
         return {"message":"Monitor note filed locally; no work or notification dispatched.","id":eid}
-    if op in ("inbox","routes","outstanding"):
+    if op in ("inbox","check","routes","outstanding"):
         with db:
             db.execute("BEGIN IMMEDIATE")
             s=role.status(db,probe=False)
             role.guard(db,a.actor or s["slug"],g if g is not None else s["generation"])
-            if op=="inbox": return pending(db,a.after)
+            if op in ("inbox","check"):
+                busy=record_read(db,s["generation"])
+                return dict(pending(db,a.after),next="After this batch, run aq monitor check again." if busy else
+                            "Inbox empty. You can idle; new mail will nudge you.")
             if op=="outstanding": return outstanding(db,a.after)
             return {"routes":[dict(r) for r in db.execute("""SELECT rr.slug,rr.terminal,rr.app,
                 (rt.slug IS NOT NULL) AS retired FROM aq_recipient_routes rr LEFT JOIN aq_retired_routes rt
                 ON rt.slug=rr.slug ORDER BY rr.slug""")],"note":"Registration is historical. Verify actual ownership and retention; liveness is checked at forward time."}
     if op=="spawn":
-        tier=next((t for t in monitor_launch.list_tiers() if t["id"]==a.tier),None)
-        require(tier and tier["available"],tier.get("reason") or "Tier unavailable" if tier else "Unknown tier")
+        task_workers.selected_tier(a.tier,a.config_revision)
         slug="monitor-"+uuid.uuid4().hex[:16]
         slot=role.reserve_launch(db,g,slug,a.actor)
         reservation=slot["reservation"]
-        result=monitor_launch.launch(a.tier,reservation,g,slug)
+        try:
+            result=monitor_launch.launch(a.tier,reservation,g,slug,a.config_revision)
+        except Exception:
+            # Unknown after durable reservation: never retry or free a possibly
+            # active launch merely because its adapter didn't return a receipt.
+            result=dict(status="unknown",reason="Launch outcome unknown. Inspect the reservation; do not retry.")
         if result["status"]=="failed":
             role.cancel_launch(db,g,reservation)
         elif result["status"]=="launched":

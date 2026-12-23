@@ -38,7 +38,7 @@ const MODULES = {
     export const theme = () => new Proxy({}, { get: () => "#000000" });
     export const settings = () => ({}), props = () => fake.props ?? {}, home = () => "/h";
     export const shared = (k) => fake.shared[k], setShared = (k, v) => { fake.shared[k] = v; };
-    export const spaces = () => fake.spaces, agents = () => [], terminals = () => [], panes = () => [], focused = () => ({});
+    export const spaces = () => fake.spaces, agents = () => [], terminals = () => fake.terminals ?? [], panes = () => [], focused = () => ({});
     export const run = (name, args) => { fake.calls.push([name, args]); };
     // Like the real one: null if absent, rejects if unreadable (an Error put in fake.files).
     export const readTextFile = async (p) => { const f = fake.files[p] ?? null; if (f instanceof Error) throw f; return f; };
@@ -51,7 +51,7 @@ registerHooks({
   load: (url, context, next) => (url.startsWith("stub:") ? { format: "module", source: MODULES[url.slice(5)], shortCircuit: true } : next(url, context)),
 });
 
-const MODS = process.env.MODS ?? fileURLToPath(new URL("..", import.meta.url));
+export const MODS = process.env.MODS ?? fileURLToPath(new URL("..", import.meta.url));
 export const load = async (file) => (await import(pathToFileURL(`${MODS}/${file}`).href));
 
 // A context that records notify() and runs spawned tasks when asked to.

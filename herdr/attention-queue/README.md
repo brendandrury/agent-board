@@ -4,6 +4,10 @@ library: review
 
 **Start with [WORKFLOW.md](WORKFLOW.md)** for who files, who receives the reply, and how to reconcile an old ask. Only fresh open decisions with a registered return mailbox belong in **Needs a response**; other candidates are **Owner pickup**, not work for you.
 
+**Installer compatibility:** this release uses a v2 install marker because older helpers cannot display some current mail. The installer upgrades recognized v1 installations after the staged build passes its check, without modifying the queue database. It does not leave a v1 marker. Older installers will refuse this directory; do not recreate an older marker to force an update. Bump the marker again if a future release would make earlier readers silently hide correspondence.
+
+**Spawn uses the tier you picked.** If the launcher configuration changes after selection, choose again. The pane won't silently launch the updated model or retry. If `hc` isn't in `~/.local/bin`, launching needs an [explicit executable path](MONITOR-API.md#explicit-task-workers) shared by the pane and agents; `PATH` alone isn't enough. Running sessions are unchanged.
+
 **Open Tasks & Asks from the command palette** (“Tasks & Asks”, or the older name “Attention Queue”), beside a pane or in its own tab. Installing it adds no Space of its own; give it one if you want it always a click away. Start with **Glance**. **All Workstreams** includes scheduled, shelved and completed work. Choose a row for evidence, ownership and conversation history. The mod ID and local helper/database paths still use `attention-queue`; this rename requires no migration.
 
 - **Respond…** saves your comment on that exact question or workstream, even if it is closed, stale, or unassigned. The monitor chooses the destination. A pending response is not an answered decision; answering one decision does not close the workstream.
@@ -64,7 +68,7 @@ On a current, explicitly unassigned, moving or blocked workstream, **Spawn agent
 
 ## How delivery works
 
-1. New feedback is saved once in the **logical monitor inbox**. A verified current monitor may get a fixed, content-free wake. Nothing starts automatically; registration or handoff does not reclassify earlier direct replies or replay old notes.
+1. New feedback is saved once in the **logical monitor inbox**. If the monitor last found it empty, the next arrival can nudge it. A busy monitor gets a quiet interval (15 minutes by default); further arrivals are coalesced. Neither an idle timer nor a handoff replays old notes. A registered agent can send an attributed, in-item note with `aq monitor message`. It's correspondence, not a human decision.
 2. The monitor reads `aq monitor inbox` and records a disposition on the item. Routed messages require an eligible, non-retired, live mailbox. The database commits before any terminal wake; raw comments never go through terminal keystrokes. The file and question dispositions send nothing to a worker. Filing here is not writing shared project memory.
 3. A specialist reads `aq inbox` and explicitly acknowledges or follows up using its *delivery ID*. **Notified ≠ read.** Held/uncertain messages remain visible to the monitor; do not blindly resend. A retired inbox cannot claim routed messages. See [MONITOR-API.md](MONITOR-API.md) for registration, handoff, deliberate recovery and launch configuration.
 

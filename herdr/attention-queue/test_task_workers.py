@@ -32,7 +32,8 @@ class WorkerFixture(unittest.TestCase):
         routing.init_routes(self.db); w.init(self.db)
         with self.db:
             q.put(self.db,self.r)
-        self.tiers=self.mock(w.monitor_launch,"list_tiers",return_value=[dict(id="t",available=True)])
+        self.revision_token="a"*64
+        self.tiers=self.mock(w.monitor_launch,"list_tiers",return_value=[dict(id="t",available=True,configRevision=self.revision_token)])
         self.launch=self.mock(w.monitor_launch,"launch_worker",
                               return_value=dict(status="launched",terminal="ta",created_ms=1234))
         self.who="ta";self.birth=1234;self.mode="pty"
@@ -63,8 +64,8 @@ class WorkerFixture(unittest.TestCase):
         return w.run(self.db,p.parse_args(["worker",*argv]),q,self.home)
 
     def start(self):
-        resp=self.command("spawn","orange","t","--revision",str(self.view()["revision"]))
-        self.candidate=self.launch.call_args.args[-1]
+        resp=self.command("spawn","orange","t","--revision",str(self.view()["revision"]),"--config-revision",self.revision_token)
+        self.candidate=self.launch.call_args.args[3]
         return resp["reservation"]
 
     def claim(self,rid):
@@ -101,21 +102,21 @@ class WorkerTests(WorkerFixture):
                     self.other.execute("DELETE FROM plans")
             self.assertGreater(self.view()["revision"],old)
             with self.assertRaisesRegex(ValueError,"changed"):
-                w.spawn(self.db,"orange","t",old,self.home,q)
+                w.spawn(self.db,"orange","t",old,self.home,q,self.revision_token)
         self.file.write_text("unreviewed evidence")
         with self.assertRaisesRegex(ValueError,"fresh"):
             self.start()
         self.launch.assert_not_called()
 
     def test_committed_reservation_blocks_second_launch_and_late_results_cannot_revive_cancel(self):
-        def in_flight(tier,rid,sid,name):
+        def in_flight(tier,rid,sid,name,token):
             p=self.view(self.other)
             self.assertEqual(p["state"],"launching")
             self.assertEqual(p["reservation"],rid)
             self.assertFalse(p["available"])
             self.assertRegex(name,r"^worker-[0-9a-f]{16}$")
             with self.assertRaisesRegex(ValueError,"already"):
-                w.spawn(self.other,sid,tier,p["revision"],self.home,q)
+                w.spawn(self.other,sid,tier,p["revision"],self.home,q,token)
             w.end(self.other,sid,rid,"cancel",confirm=True)
             return dict(status="launched",terminal="ta",created_ms=1234)
         self.launch.side_effect=in_flight
@@ -142,9 +143,14 @@ class WorkerTests(WorkerFixture):
         with self.assertRaises(ValueError):
             w.end(self.db,"orange",rid,"cancel",confirm=True)
         self.tiers.return_value=[]
-        with self.assertRaisesRegex(ValueError,"unavailable"):
+        with self.assertRaisesRegex(ValueError,"Unknown tier"):
             self.start()
         self.assertEqual(self.launch.call_count,2)
+
+    def test_changed_config_does_not_reserve_same_named_worker(self):
+        self.tiers.return_value[0]["configRevision"]="b"*64
+        with self.assertRaisesRegex(ValueError,"choose the tier again"): self.start()
+        self.assertIsNone(self.view()["reservation"]); self.launch.assert_not_called()
 
     def test_only_launched_pty_can_claim_updated_report_refuses_without_binding(self):
         rid=self.start()

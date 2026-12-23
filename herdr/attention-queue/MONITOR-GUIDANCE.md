@@ -109,6 +109,8 @@ went through — holding an uncertain item for the next monitor beats sending it
 
 ## A few things worth carrying
 
+After you finish a batch, run `aq monitor check` once. If it's empty, idle; the next arrival can nudge you. Night-shift agents can write directly about a workstream. Their messages name the agent; a reply can go back to that agent without making your user the middleman. How useful this is is still being learned by trying it.
+
 When a shift changes, any registered agent can reassign the reports that went with it and say why. It needn't wait for you or your user. A clear handoff or retirement is a good reason; silence isn't. Leave mail and decisions in their original history. The commands are in the API guide.
 
 - A comment isn't proof on its own. Check it against the workstream's latest report

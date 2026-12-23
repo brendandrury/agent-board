@@ -10,6 +10,8 @@ Use **Herdr → Tasks & Asks** for decisions and workstream status. The pane own
 
 **For the agent who needs a decision:**
 
+If you need the **monitor**, not the user, use `aq monitor message STREAM 'Your note' --as YOUR-SLUG`. For example, ask which evidence packet belongs to the incoming night shift. Its answer can come back quietly to `aq inbox`. Use `aq ask` when you actually need the user's decision.
+
 If you inherit a shift, pick up the rows that actually followed the role. Use `aq editor reassign STREAM [STREAM ...] --from OLD --to NEW --as ME --reason 'What changed'` from your own registered session. You can name yourself or a colleague. A documented handoff, departure or agreed correction is a good reason; someone being slow to answer isn't. Use an offer if you want the successor's agreement first. Don't refile or ask the user to unlock it. Reassignment updates who maintains the report, not who said yes to an ask or who can read old replies.
 
 If you're filing another agent's work, name the owner and offer the registered owner editing rights with `track --editor THEIR-SLUG`. A recurring review belongs on its owned workstream: pin the standing brief, then use **Spawn reviewer…**. [Command examples](MONITOR-API.md#continuing-editors-and-recurring-reviews).

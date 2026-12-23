@@ -25,7 +25,8 @@ Availability is a local configuration check, NOT a provider health check.
 launch() and launch_worker() are adapters, not enrollment or work execution.
 The caller commits a unique reservation BEFORE calling either exactly once
 and binds the returned terminal address + creation time BEFORE offering a
-candidate the backlog/workstream brief. No retries.
+candidate the backlog/workstream brief. Both require the original selection's
+configRevision. A change after selection fails BEFORE help or run. No retries.
 """
 
 from collections import Counter
@@ -149,7 +150,7 @@ def _load():
     return cfg, rows
 
 
-def _program(cfg, row, *, explicit_launch=False):
+def _program(cfg, row):
     if "blocked" in row:
         raise _Disabled({"identity": "Spawned session cannot prove its terminal identity.",
                          "retention": "Normal-content access not verified for this route."
@@ -184,8 +185,6 @@ def _program(cfg, row, *, explicit_launch=False):
                    all(flag in {"-m","--model","-p","--profile"} and re.fullmatch(r"[\w.:-]+", value)
                        and not value.startswith("-") for flag, value in zip(pairs[::2], pairs[1::2])),
                    "Codex no-daemon needs direct interactive argv with only model/profile selectors.")
-            if explicit_launch:
-                _verify_codex_help(codex)
         return [program, *argv[1:], *extra]
     n = row["zsh_preset"]
     _check("argv" not in row and isinstance(n, str) and _FN.fullmatch(n),
@@ -207,16 +206,40 @@ def _program(cfg, row, *, explicit_launch=False):
     alias = re.search(rb"(?m)^\s*alias\s+" + fn + rb"=(['\"]?)([A-Za-z_]\w*)\1\s*$", script)
     _check(declared(fn) or (alias and declared(alias[2])), "Launcher preset is not installed.")
     _exe("/usr/bin/shasum")
-    if codex and explicit_launch:
-        _verify_codex_help(codex)
     return [_exe(_ZSH), "-lic", _CALL, "aq-launch", str(p), n, cfg["registry_sha256"], codex, *extra]
 
 
 def _hc():
     try:
-        return _exe(routing._hc())
+        return _exe(str(Path(_exe(routing._hc(stable=True))).resolve(strict=True)))
+    except routing._Unavailable as e:
+        raise _Disabled(str(e)) from None
     except (ValueError, OSError):
-        raise _Disabled("Herdr CLI is unavailable.") from None
+        raise _Disabled("Herdr CLI unavailable; check ~/.config/herdr-attention-queue/hc-path.") from None
+
+
+def _fingerprint(*parts):
+    payload = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def _selection(cfg, row):
+    # One config snapshot, argv and stable hc path. Keep these exact objects for
+    # launch after checking the token; never run a probe just to render a list.
+    argv = _program(cfg, row)
+    hc = _hc()
+    files = []
+    dependencies = [hc, argv[0], *row.get("requires", [])]
+    if "codex_program" in row:
+        dependencies.append(row["codex_program"])
+    for value in dependencies:
+        p = _path(value).resolve(strict=True)
+        st = p.stat()
+        files.append([str(p), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    guidance = str(_path(cfg["guidance"]).resolve()) if cfg.get("guidance") else None
+    revision = _fingerprint("aq-selection-v1", cfg, row["id"], hc, argv, files,
+                            str(_path(cfg["cwd"]).resolve()), guidance)
+    return revision, hc, argv
 
 
 def list_tiers():
@@ -225,42 +248,44 @@ def list_tiers():
         cfg, rows = _load()
     except (ValueError, OSError, RuntimeError) as e:
         return [dict(id="config-error", label="Launcher configuration", available=False,
+                     configRevision=_fingerprint("invalid-config"),
                      reason=str(e) if isinstance(e, _Disabled) else _CONFIG_ERROR)]
     result = []
     for row in rows:
         reason = ""
         try:
-            _program(cfg, row)
-            _hc()
+            revision, _, _ = _selection(cfg, row)
         except _Disabled as e:
             reason = str(e)
         except (OSError, ValueError, RuntimeError):
             reason = "Configured program or launcher registry unavailable."
-        result.append(dict(id=row["id"], label=row["label"], available=not reason, reason=reason))
+        if reason:
+            # A disabled option cannot become selectable with an old receipt.
+            revision = _fingerprint("unavailable", cfg, row["id"], reason)
+        result.append(dict(id=row["id"], label=row["label"], available=not reason,
+                           reason=reason, configRevision=revision))
     return result
 
 
 _AQ = "Use /usr/bin/python3 ~/.config/herdr-app/mods/attention-queue/queue_cli.py for aq below."
 
 
-def _self_check(name):
-    # The same hc the pane resolved: the new session's PATH may not include it.
-    hc = shlex.quote(_hc())
+def _self_check(name, hc):
     return (f"Verify that YOUR session is Herdr terminal {name}; to see only its local address, run "
-            f"""{hc} get --json {name} | /usr/bin/python3 -c 'import json,sys;print(json.load(sys.stdin)["address"])'"""
+            f"""{shlex.quote(hc)} get --json {name} | /usr/bin/python3 -c 'import json,sys;print(json.load(sys.stdin)["address"])'"""
             ". Compare your own terminal identity. Stop on mismatch. "
             "Check your actual model, provider route and permission for Normal project content; "
             "if unverified, stop without opening any project content.")
 
 
-def _prompt(cfg, name, reservation, generation, successor):
+def _prompt(cfg, name, reservation, generation, successor, hc):
     guidance = (f" After self-verification, consult the operator's local guidance at "
                 f"{_path(cfg['guidance'])}; if it is not ready, stop before accepting."
                 if cfg.get("guidance") else "")
     return (
         f"Tasks & Asks monitor candidate; reservation {reservation}, generation {generation}, "
         f"mailbox {successor}. This is not an appointment or authorization to do the work. "
-        f"{_self_check(name)}{guidance} {_AQ} "
+        f"{_self_check(name,hc)}{guidance} {_AQ} "
         f"From your own eligible session only: aq monitor preview {successor} "
         f"--generation {generation} --eligible --terminal YOUR_OWN_TID. If the launch receipt "
         "is still pending, recheck status; do not spawn or enroll someone else. Review the backlog; "
@@ -268,12 +293,12 @@ def _prompt(cfg, name, reservation, generation, successor):
         "Use the returned new generation. No other session may receive this reservation.")
 
 
-def _worker_prompt(name, reservation, candidate):
+def _worker_prompt(name, reservation, candidate, hc):
     # Never include the workstream ID (even as a label), ask, policy or brief.
     return (
         f"Tasks & Asks worker candidate; reservation {reservation}, mailbox {candidate}. "
         "Claiming is not authorization to execute tasks, launch agents or take external actions. "
-        f"{_self_check(name)} {_AQ} From your own verified eligible session only, run "
+        f"{_self_check(name,hc)} {_AQ} From your own verified eligible session only, run "
         f"aq worker claim {candidate} --reservation {reservation} --eligible --terminal YOUR_OWN_TID. "
         "If the launch receipt is pending, wait for its binding; do not relaunch or guess a stream. "
         "Only after claim succeeds, use the returned stream ID in "
@@ -324,23 +349,27 @@ def _compact_ack(reply, cwd):
             and type(reply["turn"]) is int and reply["turn"] >= 0)
 
 
-def _attempt(tier_id, name, prompt, success):
+def _attempt(tier_id, name, prompt, success, config_revision):
     """One run, at most one read-only exact-address get, no retries."""
     try:
         _check(isinstance(tier_id, str) and _SLUG.fullmatch(tier_id), "Invalid launch reservation.")
+        _check(isinstance(config_revision, str) and re.fullmatch(r"[0-9a-f]{64}", config_revision),
+               "A selected launcher configuration revision is required. Refresh and choose again.")
         cfg, rows = _load()
         row = next((r for r in rows if r["id"] == tier_id), None)
         _check(row is not None, "No such configured tier.")
-        argv = _program(cfg, row, explicit_launch=True)
+        revision, hc, argv = _selection(cfg, row)
+        _check(revision == config_revision, "Launcher configuration changed. Refresh and choose again.")
+        if row.get("codex_no_daemon") is True:
+            _verify_codex_help(str(_path(row["codex_program"])))
         # A name is unique only among live terminals. A per-run non-secret tag
         # distinguishes this exact creation if a name/address is later reused.
         marker = secrets.token_hex(16)
         cwd = str(_path(cfg["cwd"]))
-        hc = _hc()
         args = [hc, "run", "--bg", "--json", "--name", name, "--label",
                 _CORRELATION_LABEL + "=" + marker, "--no-notify", "--outlive-parent",
                 "--cwd", cwd, "--", *argv,
-                prompt(cfg)]
+                prompt(cfg, hc)]
     except _Disabled as e:
         return _result("failed", str(e), name)
     except (ValueError, RuntimeError, OSError):
@@ -362,14 +391,14 @@ def _attempt(tier_id, name, prompt, success):
     return _result("unknown", "Launch outcome unknown. Inspect the named terminal; do not retry.", name)
 
 
-def launch(tier_id, reservation_id, generation, successor):
+def launch(tier_id, reservation_id, generation, successor, config_revision):
     """One attempt against a committed monitor reservation; no user data in receipt."""
     if (not all(type(n) is int and 0 <= n < 2**63 for n in (reservation_id, generation))
             or not isinstance(successor, str) or not _SLUG.fullmatch(successor) or successor == "unassigned"):
         return _result("failed", "Invalid launch reservation.")
     name = "aqm-" + hashlib.sha256(f"{generation}:{reservation_id}:{successor}".encode()).hexdigest()[:24]
-    return _attempt(tier_id, name, lambda cfg: _prompt(cfg, name, reservation_id, generation, successor),
-                    "Named terminal started; monitor has not accepted.")
+    return _attempt(tier_id, name, lambda cfg, hc: _prompt(cfg, name, reservation_id, generation, successor, hc),
+                    "Named terminal started; monitor has not accepted.", config_revision)
 
 
 def worker_name(reservation_id, candidate):
@@ -380,7 +409,7 @@ def worker_name(reservation_id, candidate):
     return "aqw-" + hashlib.sha256(f"{reservation_id}:{candidate}".encode()).hexdigest()[:24]
 
 
-def launch_worker(tier_id, reservation_id, stream_id, candidate):
+def launch_worker(tier_id, reservation_id, stream_id, candidate, config_revision):
     """Start a separate named worker, never the monitor. A reservation is DB-global.
 
     stream_id is checked locally but must never reach Herdr, the bootstrap
@@ -393,5 +422,5 @@ def launch_worker(tier_id, reservation_id, stream_id, candidate):
         name = worker_name(reservation_id, candidate)
     except ValueError as e:
         return _result("failed", str(e))
-    return _attempt(tier_id, name, lambda cfg: _worker_prompt(name, reservation_id, candidate),
-                    "Named worker terminal started; workstream has not been claimed.")
+    return _attempt(tier_id, name, lambda cfg, hc: _worker_prompt(name, reservation_id, candidate, hc),
+                    "Named worker terminal started; workstream has not been claimed.", config_revision)

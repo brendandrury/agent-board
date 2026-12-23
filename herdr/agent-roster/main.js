@@ -60,14 +60,20 @@ function modelLabel(id) {
   return s.split("/").pop();
 }
 
-// The value of --model in a command line, or null.
-function modelFlag(args) {
+// Whether a command line starts Codex: "codex", or "node .../codex.js".
+const isCodex = (args) => Array.isArray(args) && args.slice(0, 2).some((a) => /(?:^|[\/\\])codex(?:\.js|\.exe)?$/.test(String(a)));
+
+// The value of --model in a command line, or null. Codex also takes -m, which means
+// something else to other programs ("python -m pytest"), so it counts only for Codex.
+function modelFlag(args, codex = isCodex(args)) {
   if (!Array.isArray(args)) return null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (typeof a !== "string") continue;
-    if (a === "--model" && typeof args[i + 1] === "string") return args[i + 1];
     if (a.startsWith("--model=")) return a.slice(8);
+    // The next word is the model, unless there is none or it is another flag.
+    const next = args[i + 1];
+    if ((a === "--model" || (codex && a === "-m")) && typeof next === "string" && !next.startsWith("-")) return next;
   }
   return null;
 }
@@ -224,7 +230,7 @@ function fieldsOf(r, homeDir) {
 // and panes() entries when it has them.
 function describe(t, { agent: a, pane, names, homeDir, board }) {
   const L = t.labels ?? {};
-  const rawModel = L.model || modelFlag(t.foreground?.argv) || modelFlag(parseJson(L["revive.flags"])) || modelFlag(t.argv);
+  const rawModel = L.model || modelFlag(t.foreground?.argv) || modelFlag(parseJson(L["revive.flags"]), L["revive.agent"] === "codex") || modelFlag(t.argv);
   const model = rawModel ? modelLabel(rawModel) : "";
   const persona = names[model.toLowerCase()] ?? "";
   // The label, else Herdr's terminal name, else the name the model's profile claimed, else the address.

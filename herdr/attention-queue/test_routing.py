@@ -1,12 +1,107 @@
 """Offline routing contract. No test sends to Herdr or reads any terminal."""
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import routing as r
+
+
+class HcPathTests(unittest.TestCase):
+    """Discovery only: neither our stand-ins nor an installed CLI is executed."""
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        base=Path(tmp.name)
+        self.home=base/"home"; self.home.mkdir()
+        self.parent=base/"parent path"; self.child=base/"child path"
+        for path in (self.parent/"hc",self.child/"hc"):
+            self.executable(path)
+        self.bundled=self.home/".local/bin/hc"
+        self.pin=self.home/".config/herdr-attention-queue/hc-path"
+        self.pin.parent.mkdir(parents=True)
+        env=patch.dict(os.environ,{"HOME":str(self.home),"PATH":str(self.parent)},clear=True)
+        env.start();self.addCleanup(env.stop)
+
+    def executable(self,path):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text("fixture; not to be executed")
+        path.chmod(0o700)
+        return path
+
+    def configure(self,raw,mode=0o600):
+        self.pin.write_bytes(raw)
+        self.pin.chmod(mode)
+
+    def test_discovery_uses_path_but_path_alone_never_enables_launch(self):
+        for path in (self.parent,self.child):
+            with patch.dict(os.environ,{"PATH":str(path)}):
+                self.assertEqual(r._hc(),str(path/"hc"))
+                with self.assertRaisesRegex(ValueError,"absolute executable path.*hc-path"):
+                    r._hc(stable=True)
+
+    def test_stable_parent_and_child_resolve_same_literal_installed_path(self):
+        self.executable(self.bundled)
+        chosen=self.executable(self.home/"with spaces"/"hc")
+        for path in (self.parent,self.child):
+            with patch.dict(os.environ,{"PATH":str(path)}):
+                self.assertEqual(r._hc(stable=True),str(self.bundled))
+                self.assertEqual(r._hc(),str(self.bundled))
+                self.configure((str(chosen)+"\n").encode())
+                self.assertEqual(r._hc(stable=True),str(chosen))
+                self.assertEqual(r._hc(),str(chosen))
+                self.pin.unlink()
+
+    def test_independent_helper_with_empty_path_resolves_pane_installation(self):
+        chosen=self.executable(self.home/"installation directory"/"hc")
+        self.configure(str(chosen).encode())
+        self.assertEqual(r._hc(stable=True),str(chosen))  # pane, conflicting hc on PATH
+        child=subprocess.run([sys.executable,"-I","-B","-c",
+                              "import sys;sys.path.insert(0,sys.argv[1]);import routing;print(routing._hc())",
+                              str(Path(r.__file__).parent)],env={"HOME":str(self.home),"PATH":""},
+                             cwd=str(self.home),capture_output=True,text=True,check=True,timeout=4)
+        self.assertEqual(child.stdout.strip(),str(chosen))
+
+    def test_invalid_explicit_pin_never_falls_back(self):
+        self.executable(self.bundled)
+        ok=str(self.bundled).encode()
+        bad=self.home/"not-executable";bad.write_text("")
+        for raw,mode in [(b"hc",0o600),(b"~/bin/hc",0o600),(b"$HOME/bin/hc",0o600),
+                         (ok+b"\n\n",0o600),(ok+b"\n"+ok,0o600),(b"\xff",0o600),
+                         (ok+b"\x00",0o600),(b"/"+b"x"*4096,0o600),(ok,0o644),
+                         (str(bad).encode(),0o600),(str(bad.parent).encode(),0o600),
+                         (str(self.home/"missing").encode(),0o600)]:
+            self.configure(raw,mode)
+            for stable in (False,True):
+                with self.assertRaisesRegex(ValueError,"Invalid hc pin"):
+                    r._hc(stable=stable)
+        self.configure(ok)
+        with patch.object(r.os,"getuid",return_value=os.getuid()+1):
+            with self.assertRaisesRegex(ValueError,"operator-owned"):
+                r._hc()
+
+    def test_symlink_fifo_or_directory_config_is_not_an_absent_pin(self):
+        self.executable(self.bundled)
+        self.pin.symlink_to(self.home/"missing")
+        with self.assertRaisesRegex(ValueError,"Invalid hc pin"):
+            r._hc(stable=True)
+        self.pin.unlink()
+        os.mkfifo(self.pin,0o600)
+        with self.assertRaisesRegex(ValueError,"Invalid hc pin"):
+            r._hc()
+        self.pin.unlink(); self.pin.mkdir()
+        with self.assertRaisesRegex(ValueError,"Invalid hc pin"):
+            r._hc()
+
+    def test_nonexecutable_bundle_does_not_qualify_as_stable(self):
+        self.executable(self.bundled).chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"hc-path"):
+            r._hc(stable=True)
+        self.assertEqual(r._hc(),str(self.parent/"hc"))
 
 
 class RoutingTests(unittest.TestCase):

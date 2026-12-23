@@ -122,10 +122,10 @@ class StoreTests(unittest.TestCase):
         w=q.task_workers
         with self.db:
             q.put(self.db,dict(q.get(self.db,"speech"),owner="Unassigned",origin=q.UNBOUND))
-        with patch.object(q.monitor.monitor_launch,"list_tiers",return_value=[dict(id="demo",available=True)]), \
+        with patch.object(q.monitor.monitor_launch,"list_tiers",return_value=[dict(id="demo",available=True,configRevision="a"*64)]), \
              patch.object(q.monitor.monitor_launch,"launch_worker",return_value=dict(status="launched",terminal="ta",created_ms=55)) as launch:
-            r=w.spawn(self.db,"speech","demo",self.row()["worker"]["revision"],self.home,q)
-            candidate=launch.call_args.args[-1]
+            r=w.spawn(self.db,"speech","demo",self.row()["worker"]["revision"],self.home,q,"a"*64)
+            candidate=launch.call_args.args[3]
         def register(db,slug,terminal):
             target=q.routing._Target("ta",55,1,2,3,"start","demo")
             db.execute("INSERT INTO aq_recipient_routes VALUES(?,?,?,?,?,?,?,?,?,?)",(slug,*target,"pty",""))
@@ -156,7 +156,8 @@ class StoreTests(unittest.TestCase):
         os.utime(review,(after,after))
         self.assertEqual(self.row()["fresh"],"changed")
         self.assertIn("REVIEW.md",self.row()["changeHint"])
-        self.respond()
+        self.assertIn("Saved as a note",self.respond()["message"])
+        self.assertIn("Already saved as a note",self.respond()["message"])
         self.assertEqual(self.row()["events"][-1]["kind"],"feedback_note")
         self.assertEqual(self.row()["asks"][0]["status"],"open")
     def test_handling_roundtrip_ack_and_scope(self):
@@ -189,6 +190,65 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(wake.call_args.args[1],"monitor")
             self.assertEqual(wake.call_args.kwargs["notice"],q.routing.MONITOR_NOTICE)
         self.assertEqual(self.row()["events"][-1]["text"],"Not this week")
+
+    def monitor_check(self,after=0,op="check"):
+        return q.monitor.run(self.db,SimpleNamespace(cmd="monitor",op=op,generation=None,actor=None,after=after),q)
+
+    def test_arrival_nudges_idle_then_coalesces_busy_mail_from_last_actual_read(self):
+        self.start_monitor()
+        with patch.object(q.monitor.time,"time",return_value=5000) as clock, patch.object(q.routing,"notify_route",return_value=("notified","")) as spy:
+            self.assertEqual(self.monitor_check()["items"],[])
+            first=self.respond(text="one")["id"]; self.respond(text="two")
+            self.assertEqual(spy.call_count,1)
+            clock.return_value=15000  # quiet for hours is not a lost role
+            self.monitor_check(op="inbox")
+            self.assertEqual(self.monitor_check(after=9999)["items"],[])
+            self.assertEqual(q.monitor.panel(self.db)["lastInboxResult"],"nonempty")
+            clock.return_value+=899; self.respond(text="before"); self.assertEqual(spy.call_count,1)
+            self.row(); q.monitor_role.heartbeat(self.db,"monitor",1)
+            clock.return_value+=1; self.respond(text="at threshold"); self.respond(text="another")
+            self.assertEqual(spy.call_count,2)
+            for item in q.monitor.pending(self.db)["items"]: self.dispose(item["id"],"file")
+            self.assertEqual(self.monitor_check()["items"],[])
+            self.respond(text="after empty")
+            self.assertEqual(spy.call_count,3)  # re-armed immediately
+            self.assertFalse(q.monitor.notice_current(self.db,dict(slug="monitor",generation=1),first))
+
+    def test_transfer_keeps_mail_but_separates_preview_checks_and_delayed_wakes(self):
+        self.start_monitor()
+        first=self.respond()
+        self.monitor_check()
+        with self.db:
+            for i,name in enumerate(("monitor","next"),20):
+                target=q.routing._Target("t"+str(i),i,i,i+1,i+1,"birth","claude-code")
+                self.db.execute("INSERT INTO aq_recipient_routes VALUES(?,?,?,?,?,?,?,?,?,?)",(name,*target,"pty",""))
+            self.db.execute("UPDATE aq_monitor_role SET successor='next' WHERE id=1")
+        with patch.object(q.routing,"notify_route",return_value=("notified","")) as spy:
+            q.monitor_role.preview(self.db,"next",1,q.monitor.pending)
+            self.respond(text="after preview"); self.assertFalse(spy.called)
+            q.monitor_role.accept(self.db,"next",1)
+            self.assertIsNone(q.monitor.panel(self.db)["lastInboxResult"])
+            self.assertFalse(q.monitor.notice_current(self.db,dict(slug="monitor",generation=1),first["id"]))
+            self.assertEqual(len(self.monitor_check()["items"]),2)
+            self.respond(text="successor busy"); self.assertFalse(spy.called)
+
+    def test_attributed_agent_round_trip_is_not_an_ask_or_an_interrupt_to_worker(self):
+        self.start_monitor()
+        with patch.object(q.routing,"can_receive",return_value=False),self.assertRaisesRegex(ValueError,"own registered"):
+            q.send(self.db,"agent","speech","-","Not mine",self.home,sender="fake")
+        with self.assertRaisesRegex(ValueError,"same workstream"):
+            q.send(self.db,"agent","speech","clearance","reply",self.home,sender="tester",parent=9999)
+        mail=q.send(self.db,"agent","speech","clearance","End of shift; review only",self.home,sender="tester")
+        self.assertEqual(self.monitor_check()["items"][0]["sender"],"tester")
+        r=self.row(); self.assertEqual(r["asks"][0]["status"],"open")
+        self.assertEqual(r["events"][-1]["sender"],"tester")
+        with self.assertRaises(ValueError): self.dispose(mail["id"],"file",resolve="answer")
+        with patch.object(q.routing,"notify_route",side_effect=AssertionError("silent reply")):
+            self.dispose(mail["id"],"respond",eligible_target=True,reason="Thanks; leave the report parked.")
+            delivery=q.receive(self.db)["messages"][0]
+            self.assertEqual((delivery["parent"],delivery["origin"],delivery["text"]),(mail["id"],"tester","Thanks; leave the report parked."))
+            q.receive(self.db,delivery["id"])
+        self.assertEqual(self.row()["asks"][0]["status"],"open")
     def test_original_ask_is_immutable(self):
         r=dict(self.record,id="new",origin="tester")
         with patch.object(q.routing,"can_receive",return_value=True),patch.object(q.routing,"route_bound",return_value=True):

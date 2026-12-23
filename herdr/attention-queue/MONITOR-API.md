@@ -13,6 +13,10 @@ aq monitor heartbeat --as my-slug --generation G
 
 `N` is the **vacant** generation from status. Registration returns a **new generation G**. Never hard-code it, borrow a slug, or pass `--eligible` without verifying model, access route, and retention for the **actual** workload first. If you cannot read the pending content, don't enroll or preview. No raw pending backlog is put into launch prompts. A monitor inbox item has an ID, original words and kind, workstream/ask, source/review context and recorded initiating mailbox. That mailbox is a lead, not a mandatory or permanently live destination.
 
+**At a stopping point, run `aq monitor check`.** It's the same authenticated inbox read as `monitor inbox`. An empty inbox arms a nudge for the next arrival. A nonempty read gives the monitor a quiet interval (default 15 minutes); only a *new arrival* after that interval can nudge again. Bursts share one notice; no periodic timer, reminder loop or wake per item. `aq monitor wake-delay` shows the local interval; e.g. `aq monitor wake-delay 20` changes it. Status/heartbeat don't count as reading mail, nor does a successor preview. After enrolling or accepting, check once from the new generation. Existing mail is kept without replaying wakes; before the first read a new arrival can nudge once, with the same cooldown.
+
+**Agent correspondence:** `aq monitor message STREAM 'Which report should the night shift pick up?' --as MY-SLUG` queues a signed-in agent's note on a workstream; add `--ask ASK-ID` if relevant and `--parent EVENT-ID` to continue that thread. It is attributed to the verified sending session, not the user. It doesn't create a human ask or count as an answer. To reply just to that sender, use `aq monitor handle ID respond --reason 'Use the reviewed report; leave the decision open.' --eligible-target --as ME --generation G`. The reply goes quietly to the sender's `aq inbox` and stays on the item. A normal monitoring disposition or a genuine new human question is separate.
+
 ### Handle feedback in-item
 
 ```sh
@@ -38,7 +42,7 @@ aq register NEW_SLUG --terminal ITS_OWN_TID
 # In the incumbent session:
 aq monitor handoff NEW_SLUG --as CURRENT --generation G
 # Or launch one configured tier as a nominated successor:
-aq monitor spawn TIER --as CURRENT --generation G
+aq monitor spawn TIER --as CURRENT --generation G --config-revision SELECTED_CONFIG_REVISION
 # The successor runs these from its OWN eligible session:
 aq monitor preview NEW_SLUG --generation G --eligible --terminal MY_OWN_TID
 aq monitor accept NEW_SLUG --generation G
@@ -69,7 +73,11 @@ The **filer** is permanent history. The **editor** controls future report update
 
 ### Explicit task workers
 
-**Spawn agent…** on an eligible unassigned stream calls `aq worker spawn STREAM TIER --revision N`. A positive launch receipt means a named Herdr session started, **not** that anyone has claimed the task. The bootstrap contains an opaque reservation, not the task text, stream ID, user comments or a monitor appointment. Only the reserved eligible session may run `aq worker claim CANDIDATE --reservation K --eligible --terminal OWN_TID` and then `aq worker brief STREAM --as CANDIDATE`. The claimed worker can use ordinary `aq review` to record its own scoped work; the original filer and return-address history stay intact.
+**Spawn agent…** on an eligible unassigned stream calls `aq worker spawn STREAM TIER --revision N --config-revision SELECTED_CONFIG_REVISION`. A positive launch receipt means a named Herdr session started, **not** that anyone has claimed the task. The bootstrap contains an opaque reservation, not the task text, stream ID, user comments or a monitor appointment. Only the reserved eligible session may run `aq worker claim CANDIDATE --reservation K --eligible --terminal OWN_TID` and then `aq worker brief STREAM --as CANDIDATE`. The claimed worker can use ordinary `aq review` to record its own scoped work; the original filer and return-address history stay intact.
+
+**Selecting a tier.** In the pane, a changed configuration clears your selection; pick again. At the CLI, inspect `aq monitor status` and use the chosen tier's exact `configRevision` along with its ID. This applies to monitor, nominated successor, owner and reviewer launches. Role generation and worker revision are separate: they guard the role or task, not the model selection. An older command without a config revision cannot start anything.
+
+**Portable Herdr CLI path.** An `hc` at `~/.local/bin/hc`, where Herdr's installer puts it, needs no setup here. For another install, put **one literal absolute path** to the intended `hc` executable in `~/.config/herdr-attention-queue/hc-path` (operator-owned regular file, mode 0600). No quotes, shell expansion or arguments. It takes precedence over `~/.local/bin/hc` and PATH; a malformed pin disables the route rather than choosing another binary. This lets the pane and a later, independently started agent resolve the same CLI even with a different PATH. Discovery outside a launch can still use PATH; PATH alone isn't sufficient for spawning.
 
 A worker may `aq worker leave STREAM --as CANDIDATE --reservation K`. If a launch is ambiguous, inspect the named terminal first: `aq worker cancel STREAM --reservation K --confirm` releases that unclaimed reservation, not the terminal. For a reconciled claimed worker departure use `aq worker release STREAM --reservation K --confirm`. Nothing respawns automatically. If the underlying report still names an owner, reconcile it as well; do not interpret a cleared slot as unassigned work.
 

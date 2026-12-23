@@ -11,6 +11,9 @@ const LABEL = {moving:"Moving", blocked:"Blocked", parked:"Shelved", scheduled:"
 const FRESH = {current:"Checked", stale:"Needs recheck", changed:"Evidence changed", missing:"Source missing"};
 const LANE = {primary:"Primary focus", interrupt:"Interrupt", other:"Workstream"};
 const GENERAL = "-";
+const tierReady = t=>t?.available===true && typeof t.configRevision==="string" && /^[0-9a-f]{64}$/.test(t.configRevision) && t.configRevision.length===64;
+const sameTier = (tier,pin)=>!!pin && tierReady(tier) && tier.id===pin.id && tier.configRevision===pin.configRevision;
+const tierListed = (tiers,pin)=>Array.isArray(tiers) && tiers.some(t=>sameTier(t,pin));
 const workFlags = (s,all=false)=>{
   const n=s.asks.filter(a=>a.urgent===true && (all || pending(a))).length;
   return [s.urgent===true ? "Urgent stream" : "",n ? n+" urgent ask"+(n===1?"":"s") : ""].filter(Boolean).join(" · ");
@@ -28,6 +31,10 @@ const workerBooked = w=>["launching","unknown","started"].includes(w?.state) && 
 const CLARIFY = "Please clarify what you need from me, the options, and what happens if I don't respond.";
 const pending = a => ["open","clarifying","awaiting_monitor"].includes(a.status);
 const nameOf = s => LABEL[s.state] || s.state;
+const reportOwner = s => s.reportedOwner || s.owner || "Unassigned";
+const workerLabel = s => s.worker?.state==="claimed" && s.worker.holder
+  ? (s.worker.kind==="reviewer" ? "Reviewer: " : "Worker: ")+s.worker.holder : "";
+const ownerLine = s => [reportOwner(s),workerLabel(s)].filter(Boolean).join(" · ");
 const attention = s => s.asks.filter(pending);
 const reportQuestions = s => s.asks.filter(a=>a.monitorQuestion!==true && ["open","clarifying"].includes(a.status));
 const remaining = s => s.fresh !== "current" && (reportQuestions(s).length || ["moving","blocked"].includes(s.state) || s.due);
@@ -46,10 +53,10 @@ const receipts = (s,aid)=>s.events.filter(e=>(aid===undefined || e.ask===aid) &&
 const wake = {queued:"Mailbox queued · wake not confirmed",notified:"Mailbox notified · read not confirmed",held:"Mailbox saved · wake held",uncertain:"Mailbox saved · wake uncertain",acknowledged:"Mailbox acknowledged",superseded:"Mailbox superseded after reconciliation"};
 const actionTrail = e=>Array.isArray(e.receipt?.actions) ? e.receipt.actions : [];
 const partial = r=>r.action!=="reopen" && (r.final===0 || r.final===false);
-const mailbox = r=>r?.target ? (wake[r.delivery] || "Mailbox status unconfirmed") : "";
+const mailbox = r=>r?.target ? (r.action==="respond" && r.delivery==="queued" ? "Reply saved · no wake" : wake[r.delivery] || "Mailbox status unconfirmed") : "";
 const receiptText = e=>{
   const r=e.receipt, parts=actionTrail(e).filter(partial).length;
-  return [RECEIPT[receiptState(e)],parts ? parts+" partial route"+(parts===1 ? "" : "s") : "",r?.actor && "by "+r.actor,
+  return [e.sender && "Agent message from "+e.sender,RECEIPT[receiptState(e)],parts ? parts+" partial route"+(parts===1 ? "" : "s") : "",r?.actor && "by "+r.actor,
     r?.target && "→ "+r.target,mailbox(r),r?.reason].filter(Boolean).join(" · ");
 };
 const monSummary = s=>{
@@ -143,6 +150,13 @@ export default class AttentionQueue extends View {
       if (!Array.isArray(d.streams) || typeof d.day !== "string" || !d.streams.every(s=>
         s?.id && s.title && Array.isArray(s.asks) && Array.isArray(s.events))) throw Error("Local helper returned an incomplete view.");
       this.doc = d; this.error = "";
+      // Never rebind a selected id to replacement launch settings. Even if
+      // the exact old settings later return, the user must select again.
+      for (const key of ["tier","workerTier"]) {
+        if (this[key] && !tierListed(d.monitor?.tiers,this[key])) {
+          this[key]=null;this.notice="The selected tier changed or is unavailable. Choose a tier again before spawning.";
+        }
+      }
     } catch (e) { this.error = String(e.message || e); }
   }
 
@@ -203,9 +217,9 @@ export default class AttentionQueue extends View {
       started:reviewer ? "Reviewer started · review not claimed" : "Agent started · ownership not claimed",
       claimed:reviewer ? "Reviewer claimed this run · editor unchanged" : "Claimed by worker"}[w.state] || "Worker status unavailable";
     const tiers=Array.isArray(this.doc?.monitor?.tiers) ? this.doc.monitor.tiers : [];
-    const available=workerReady(s) && tiers.some(t=>t.available===true);
+    const available=workerReady(s) && tiers.some(tierReady);
     const form=available && this.workerForm?.id===s.id && this.workerForm.rev===w.revision && this.workerForm.kind===kind;
-    const chosen=form && tiers.find(t=>t.available===true && t.id===this.workerTier);
+    const chosen=form && tiers.find(t=>sameTier(t,this.workerTier));
     const cancel=workerBooked(w) && this.workerCancel?.id===s.id && this.workerCancel.res===w.reservation;
     return v_flex().min_w(0).gap(3)
       .when(!!rec,b=>b.child(fact("Review brief",rec.source || "Not recorded"))
@@ -218,11 +232,13 @@ export default class AttentionQueue extends View {
       },{off:busy,tip:reviewer ? "Start one review from the reviewed brief. The owner and editor stay in place." : "Choose a tier for this task, not the inbox monitor."}))))
       .when(workerReady(s) && !available,b=>b.child(para("No configured tier is available.",t.muted,11)))
       .when(form,b=>b.child(para(reviewer ? "Start one review of the brief above. This does not transfer ownership or editing rights, or schedule any launches." : "Choose a tier for this unassigned task. Starting a terminal does not assign ownership.",t.muted,11))
-        .child(h_flex().gap(4).flex_wrap().children(tiers.map(t=>click("worker-tier-"+t.id,t.label+(t.available ? "" : " · unavailable"),
-          ()=>{this.workerTier=t.id;},{on:chosen?.id===t.id,off:busy||t.available!==true,tip:t.reason || t.label}))))
+        .child(h_flex().gap(4).flex_wrap().children(tiers.map(t=>click("worker-tier-"+t.id,t.label+(tierReady(t) ? "" : " · unavailable"),
+          ()=>{if (tierListed(this.doc?.monitor?.tiers,t)) this.workerTier={id:t.id,configRevision:t.configRevision};},
+          {on:chosen?.id===t.id,off:busy||!tierReady(t),tip:t.reason || t.label}))))
         .child(h_flex().gap(4).child(click("worker-spawn",chosen ? "Spawn "+chosen.label+" "+kind : "Spawn "+kind,cx=>{
-          if (!chosen || this.workerTier!==chosen.id || !workerReady(s) || this.workerForm?.rev!==w.revision || this.workerForm.kind!==kind) return;
-          this.workerForm=null;this.workerTier=null;this.taskWrite(s,["worker","spawn",s.id,chosen.id,"--revision",String(w.revision)],cx);
+          if (!sameTier(chosen,this.workerTier) || !tierListed(this.doc?.monitor?.tiers,this.workerTier) || !workerReady(s) || this.workerForm?.rev!==w.revision || this.workerForm.kind!==kind) return;
+          const pin=this.workerTier;
+          this.workerForm=null;this.workerTier=null;this.taskWrite(s,["worker","spawn",s.id,pin.id,"--revision",String(w.revision),"--config-revision",pin.configRevision],cx);
         },{off:busy||!chosen})).child(click("worker-close","Back",()=>{this.workerForm=null;this.workerTier=null;}))))
       .when(workerBooked(w),b=>b.child(h_flex().gap(4).flex_wrap().child(click("worker-cancel",cancel ? "Confirm release of reservation "+w.reservation : "Inspect / release reservation…",cx=>{
         if (!cancel) {this.workerCancel={id:s.id,res:w.reservation};return;}
@@ -231,12 +247,12 @@ export default class AttentionQueue extends View {
       },{off:busy})).when(cancel,b=>b.child(click("worker-keep","Keep reservation",()=>{this.workerCancel=null;}))))
       .when(cancel,b=>b.child(para("Inspect the attempt and any terminal above first. Release only this reservation; no agent is stopped or started.",t.muted,11))));
   }
-  monitorAction(action,snapshot,cx) {
+  monitorAction(action,snapshot,cx,chosen=null) {
     const m=this.doc?.monitor;
     if (checking() || this.writing || this.reading || this.error || !monReady(m) || m.generation!==snapshot.generation || m.state!==snapshot.state || m.holder!==snapshot.holder) return;
     let args;
-    if (action==="spawn" && m.state==="vacant" && !m.reservation && !m.successor && this.tier?.gen===m.generation && m.tiers?.some(t=>t.available && t.id===this.tier.id)) {
-      args=["monitor","spawn",this.tier.id,"--generation",String(m.generation)];
+    if (action==="spawn" && m.state==="vacant" && !m.reservation && !m.successor && this.tier?.gen===m.generation && sameTier(chosen,this.tier) && tierListed(m.tiers,this.tier)) {
+      args=["monitor","spawn",this.tier.id,"--generation",String(m.generation),"--config-revision",this.tier.configRevision];
     } else if (action==="recover" && this.recover?.gen===m.generation && this.recover.state===m.state && this.recover.holder===m.holder && ["stale","dead"].includes(m.state) && m.recoverable===true) {
       args=["monitor","recover","--generation",String(m.generation),"--confirm"];
     } else if (action==="cancel" && Number.isSafeInteger(m.reservation) && m.reservation>0 && this.cancel?.gen===m.generation && this.cancel.reservation===m.reservation && snapshot.reservation===m.reservation) {
@@ -252,7 +268,7 @@ export default class AttentionQueue extends View {
   monitorPanel(m) {
     const t=theme(), busy=this.writing||this.reading||!!this.error;
     if (!monReady(m)) return tile().child(para("Monitor status unavailable. No launch or routing action is available.",t.blocked));
-    const tiers=Array.isArray(m.tiers) ? m.tiers : [], chosen=this.tier?.gen===m.generation && tiers.find(t=>t.available && t.id===this.tier.id);
+    const tiers=Array.isArray(m.tiers) ? m.tiers : [], chosen=this.tier?.gen===m.generation && tiers.find(t=>sameTier(t,this.tier));
     const confirms=this.recover?.gen===m.generation && this.recover.holder===m.holder && this.recover.state===m.state;
     const booked=Number.isSafeInteger(m.reservation) && m.reservation>0, cancel=this.cancel?.gen===m.generation && this.cancel.reservation===m.reservation;
     const activity=this.doc.streams.filter(s=>receipts(s).length);
@@ -260,6 +276,7 @@ export default class AttentionQueue extends View {
       .child(section("Inbox monitor",MON[m.state]))
       .child(fact("Holder",m.holder || "No registered monitor"))
       .child(fact("Check-in",m.lastSeen ? m.lastSeen+" · "+age(m.lastSeen) : "No check-in recorded"))
+      .when(!!m.lastInboxCheck,b=>b.child(fact("Inbox read",age(m.lastInboxCheck)+" · "+m.lastInboxResult+" at last read")))
       .child(fact("Inbox",m.pending+" pending · generation "+m.generation))
       .when(!!m.roleHealth,b=>b.child(fact("Identity",m.roleHealth)))
       .when(!!m.successor,b=>b.child(fact("Handoff","Nominated: "+m.successor+" · not transferred until accepted")))
@@ -270,10 +287,11 @@ export default class AttentionQueue extends View {
         },{off:busy})).when(cancel,b=>b.child(click("keep-reservation","Keep reservation",()=>{this.cancel=null;})))))
       .when(m.state==="vacant" && !booked && !m.successor,b=>b.child(section("Spawn monitor","Optional"))
         .child(para("Select an available tier to launch one agent. Leaving this vacant keeps feedback in the inbox.",t.muted,11))
-        .child(h_flex().flex_wrap().gap(4).children(tiers.map(t=>click("tier-"+t.id,t.label+(t.available ? "" : " · unavailable"),
-          ()=>{this.tier={id:t.id,gen:m.generation};},{on:chosen?.id===t.id,off:busy||!t.available,tip:t.reason || t.label}))))
-        .when(!tiers.some(t=>t.available),b=>b.child(para("No configured launcher is available.",t.muted,11)))
-        .child(h_flex().child(click("monitor-spawn",chosen ? "Spawn "+chosen.label+" monitor" : "Spawn monitor",cx=>this.monitorAction("spawn",m,cx),{off:busy||!chosen}))))
+        .child(h_flex().flex_wrap().gap(4).children(tiers.map(t=>click("tier-"+t.id,t.label+(tierReady(t) ? "" : " · unavailable"),
+          ()=>{if (tierListed(this.doc?.monitor?.tiers,t)) this.tier={id:t.id,gen:m.generation,configRevision:t.configRevision};},
+          {on:chosen?.id===t.id,off:busy||!tierReady(t),tip:t.reason || t.label}))))
+        .when(!tiers.some(tierReady),b=>b.child(para("No configured launcher is available.",t.muted,11)))
+        .child(h_flex().child(click("monitor-spawn",chosen ? "Spawn "+chosen.label+" monitor" : "Spawn monitor",cx=>this.monitorAction("spawn",m,cx,chosen),{off:busy||!chosen}))))
       .when(!!m.recoverable && ["stale","dead"].includes(m.state),b=>b.child(para("Recovering releases the current claim and fences its generation. A delayed check-in is not proof of exit. Nothing is spawned.",t.muted,11))
         .child(h_flex().gap(4).child(click("monitor-recover",confirms ? "Confirm recovery" : "Recover…",cx=>{
           if (confirms) this.monitorAction("recover",m,cx); else this.recover={gen:m.generation,holder:m.holder,state:m.state};
@@ -298,10 +316,11 @@ export default class AttentionQueue extends View {
       .child(h_flex().child(click("agent-help",this.agentHelp ? "Hide agent commands" : "Agent commands…",()=>{this.agentHelp=!this.agentHelp;})))
       .when(this.agentHelp,b=>b.child(para("Copy a command for the agent’s own terminal. Replace uppercase placeholders. Register or preview may need --terminal with that agent’s own terminal ID. Copying does not change the role.",t.muted,11))
         .when(!!m.holder,b=>b.child(para("For a manual handoff, the successor must first register its own mailbox from a different session. Nominate that existing mailbox slug, not a new name. The successor previews the inbox before accepting.",t.muted,11)))
+        .when(!!m.holder && !m.successor && Array.isArray(m.tiers) && m.tiers.some(tierReady),b=>b.child(para("For a successor launch, copy the tier ID and its matching configRevision from monitor status.",t.muted,11)))
         .child(h_flex().flex_wrap().gap(4).child(copy("status","Status","status"))
           .when(m.state==="vacant",b=>b.child(copy("register","Self-register","register MY-SLUG"+gen+" --eligible")))
           .when(!!m.holder,b=>b.child(copy("handoff","Nominate successor","handoff SUCCESSOR-SLUG --as "+owner+gen))
-            .when(!m.successor && m.tiers?.some(t=>t.available),b=>b.child(copy("launch-successor","Launch successor…","spawn TIER-ID --as "+owner+gen)))
+            .when(!m.successor && Array.isArray(m.tiers) && m.tiers.some(tierReady),b=>b.child(copy("launch-successor","Launch successor…","spawn TIER-ID --as "+owner+gen+" --config-revision SELECTED-TIER-CONFIG-REVISION")))
             .child(copy("leave","Leave role","leave --as "+owner+gen)))
           .when(!!m.successor,b=>b.child(copy("preview","Successor: preview inbox","preview "+next+gen+" --eligible"))
             .child(copy("accept","Successor: accept","accept "+next+gen)))));
@@ -367,11 +386,11 @@ export default class AttentionQueue extends View {
       })
       .child(h_flex().gap(8).items_center().min_w(0)
         .child(line(s.title,t.foreground,12).font_medium().flex_1())
-        .when(!narrow,b=>b.child(line(s.owner || "Unassigned",t.muted,11).w(92)))
+        .when(!narrow,b=>b.child(line(ownerLine(s),t.muted,11).w(92).tooltip(ownerLine(s))))
         .child(tag(nameOf(s),s.state==="blocked" ? t.blocked : t.muted))
         .when(!narrow,b=>b.child(line(checked(s),s.fresh === "current" ? t.dim : t.blocked,10).w(146))))
       .when(!!workFlags(s,prefix==="all"),b=>b.child(tag(workFlags(s,prefix==="all"),t.blocked)))
-      .when(!!sub || narrow,b=>b.child(line([narrow ? [s.owner || "Unassigned",checked(s)].join(" · ") : "",sub].filter(Boolean).join("  /  "),t.muted,11)))
+      .when(!!sub || narrow,b=>b.child(line([narrow ? [ownerLine(s),checked(s)].join(" · ") : "",sub].filter(Boolean).join("  /  "),t.muted,11)))
       .when(!!monSummary(s),b=>b.child(line(monSummary(s),t.accent,11).tooltip(monSummary(s))))
       .when(flags,b=>b.child(this.followup(s)));
   }
@@ -383,7 +402,7 @@ export default class AttentionQueue extends View {
     return v_flex().min_w(0).px(6).py(3).gap(2).id("lane-"+s.id).when(beside,b=>b.flex_1()).cursor_pointer().hover(b=>b.bg(t.hover))
       .on_click((_e,cx)=>{this.pick(s,null);cx.notify();})
       .child(h_flex().min_w(0).gap(6).items_center().child(tag(LANE[s.lane].toUpperCase(),color))
-        .child(line(nameOf(s)+" · "+(s.owner || "Unassigned"),t.muted,10)))
+        .child(line(nameOf(s)+" · "+ownerLine(s),t.muted,10)))
       .child(line(s.title,t.foreground,14).font_semibold())
       .when(!!workFlags(s),b=>b.child(tag(workFlags(s),t.blocked)))
       .child(line("Next: "+(s.next || "not reported"),t.muted,11).tooltip(s.next || "Not reported"))
@@ -454,7 +473,7 @@ export default class AttentionQueue extends View {
     const t=theme(), filter=this.filter;
     const terms = this.search.value().trim().toLowerCase().split(/\s+/).filter(Boolean);
     const matches = !terms.length ? streams : streams.filter(s=>{
-      const text=[s.title,s.id,s.owner,s.why,s.next,s.revisit,s.reportedWhy,s.reportedRevisit].filter(Boolean).join(" ").toLowerCase();
+      const text=[s.title,s.id,ownerLine(s),s.why,s.next,s.revisit,s.reportedWhy,s.reportedRevisit].filter(Boolean).join(" ").toLowerCase();
       return terms.every(word=>text.includes(word));
     });
     const rows = matches.filter(s=>filter===ANY || s.state===filter);
@@ -492,6 +511,7 @@ export default class AttentionQueue extends View {
       : (done ? (a.status==="withdrawn" ? "Withdrawn ask. " : "Closed ask. ") : a?.monitorQuestion===true ? "The monitor is asking about this feedback, not reopening the original task. " : stale ? "Evidence needs rechecking. " : "")+
         "Feedback is saved for the monitor. Queuing it does not deliver it to an owner or answer an ask.";
     const source=recipient(s,a), history=receipts(s,a?.id || GENERAL);
+    const noteOnly=!!a && (done || (a.monitorQuestion!==true && (stale || s.reportedState==="complete")));
     const actualQuestion = has ? raw : CLARIFY;
     return box
       .child(h_flex().min_w(0).gap(7).items_center().child(tag("FEEDBACK",t.accent)).child(line("→ monitor inbox",t.foreground,12).font_medium()))
@@ -501,8 +521,8 @@ export default class AttentionQueue extends View {
       .when(!!history.length,b=>b.child(para(receiptText(history[history.length-1]),t.accent,11)))
       .child(edit.w_full().p(5).border(1).rounded(4).border_color(t.input).bg(t.background).text_color(t.foreground))
       .child(h_flex().flex_wrap().gap(5).items_center()
-        .child(click("send-reply","Queue feedback",cx=>this.mutate("reply",s,a,raw,cx,true),{off:busy||!has,primary:!busy&&has}))
-        .child(click("ask-question",has ? "Ask as clarification" : "Request clarification",cx=>this.mutate("clarify",s,a,actualQuestion,cx,has),
+        .child(click("send-reply",noteOnly ? "Queue as note" : "Queue feedback",cx=>this.mutate("reply",s,a,raw,cx,true),{off:busy||!has,primary:!busy&&has}))
+        .child(click("ask-question",noteOnly ? "Send question as note" : has ? "Ask as clarification" : "Request clarification",cx=>this.mutate("clarify",s,a,actualQuestion,cx,has),
           {off:busy||(!has && a?.status === "clarifying"),tip:has ? "Send this question rather than an answer." : CLARIFY}))
         .when(has,b=>b.child(line("Draft kept locally",t.dim,10))));
   }
@@ -535,7 +555,7 @@ export default class AttentionQueue extends View {
       .child(h_flex().min_w(0).flex_wrap().gap(6).items_center()
         .child(click("detail-back","‹ Back",()=>this.back()))
         .child(tag((LANE[s.lane] || "Workstream").toUpperCase(),s.lane==="interrupt" ? t.blocked : t.accent))
-        .child(line(nameOf(s)+" · "+(s.owner || "Unassigned"),t.muted,11)))
+        .child(line(nameOf(s)+" · "+reportOwner(s),t.muted,11)))
       .child(para(s.title,t.foreground,18).font_semibold())
       .when(s.urgent===true,b=>b.child(tag("Urgent stream",t.blocked)))
       .when(!!s.editor,b=>b.child(fact("Editor",s.editor.editor || "No continuing editor recorded"))

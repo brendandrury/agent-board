@@ -310,38 +310,49 @@ def review(db, sid, actor, source, why, next_step, state, owner, home=HOME,monit
     return {"message": "Local claim reviewed. Delivery routes did not change."}
 
 
-def send(db, kind, sid, aid, text, home=HOME):
+def send(db, kind, sid, aid, text, home=HOME, *, sender=None,parent=None):
     text = line(text, "response", 4000)
-    check(kind in ("reply","clarify"), "Unknown feedback kind")
+    check(kind in ("reply","clarify","agent") and (kind=="agent")==bool(sender), "Unknown or unattributed feedback kind")
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if sender:
+            check(routing.can_receive(db,sender),"Send agent mail from your own registered session")
+        if parent is not None:
+            check(sender and db.execute("SELECT 1 FROM events WHERE id=? AND stream=? AND ask=?",
+                  (parent,sid,aid)).fetchone(),"Reply parent must belong to the same workstream and ask")
         r = get(db, sid)
         a = next((a for a in r["asks"] if a["id"] == aid), None)
         check(aid == "-" or a, "Unknown decision")
         origin = a["origin"] if a else r["origin"]
         prior = list(db.execute("SELECT * FROM events WHERE stream=? AND ask=? ORDER BY id", (sid, aid)))
-        last = db.execute("""SELECT e.id,e.text,e.delivery,e.at,f.mode FROM events e JOIN aq_feedback f ON f.id=e.id
-            WHERE e.stream=? AND e.ask=? ORDER BY e.id DESC LIMIT 1""",(sid,aid)).fetchone()
+        last = db.execute("""SELECT e.id,e.text,e.kind,e.delivery,e.at,f.mode FROM events e JOIN aq_feedback f ON f.id=e.id
+            LEFT JOIN aq_agent_mail am ON am.item=f.id WHERE e.stream=? AND e.ask=? AND am.sender IS ?
+            AND e.parent IS ? ORDER BY e.id DESC LIMIT 1""",(sid,aid,sender,parent)).fetchone()
         if (last and last["text"] == text and last["mode"] == kind and
             (last["delivery"]=="monitor_pending" or datetime.now(timezone.utc)-timestamp(last["at"])<timedelta(seconds=15))):
-            return {"message":"Already recorded; not queued twice.", "id":last["id"],
+            return {"message":("Already saved as a note; the ask was not changed." if aid!="-" and last["kind"]=="feedback_note"
+                               else "Already recorded; not queued twice."), "id":last["id"],
                     "delivery":last["delivery"]}
         eligible = bool(a and (monitor.is_monitor_question(prior,aid) or
                         (r["state"] != "complete" and fresh(r,datetime.now().astimezone(),home) == "current"))
                         and ask_status(prior,aid) in ("open","clarifying","awaiting_monitor"))
-        eid = event(db,sid,"feedback_"+(kind if eligible else "note"),text,aid,origin,"monitor_pending")
+        eid = event(db,sid,"feedback_"+(kind if sender or eligible else "note"),text,aid,origin,"monitor_pending",parent=parent)
         db.execute("INSERT INTO aq_feedback(id,mode,context) VALUES(?,?,?)",(eid,kind,json.dumps(
             {k:r[k] for k in ("title","owner","state","source","sha256","checked")} | {"ask":a})))
         slot = monitor_role.status(db,probe=False)
+        if sender: db.execute("INSERT INTO aq_agent_mail VALUES(?,?)",(eid,sender))
+        nudge=monitor.reserve_notice(db,slot,eid)
     # The durable logical inbox survives a lost wake, a vacant role or a handoff.
     # A wake carries no user words and cannot read the inbox on a retired generation.
-    detail = "Saved for monitor review."
-    if slot["slug"] and not slot["stale"]:
+    detail = ("Saved as a note for monitor review; the ask was not changed." if not sender and aid!="-" and not eligible
+              else "Saved for monitor review.")
+    if nudge:
         try:
             now = monitor_role.status(db)
             if (now["generation"] == slot["generation"] and now["health"] == "live"
-                    and not monitor.retired(db,now["slug"])):
-                state,_ = routing.notify_route(db,now["slug"],eid,notice=routing.MONITOR_NOTICE)
+                    and not monitor.retired(db,now["slug"]) and monitor.notice_current(db,slot,eid)):
+                state,_ = routing.notify_route(db,now["slug"],eid,notice=routing.MONITOR_NOTICE,
+                            still_current=lambda: monitor.notice_current(db,slot,eid))
                 detail += " Monitor wake: "+state+"."
         except (ValueError,RuntimeError,OSError):
             detail += " Wake unconfirmed; no retry."
@@ -398,7 +409,7 @@ def unplan(db,sid):
 
 def receive(db, eid=None, text=None):
     if eid is None:
-        rows = db.execute("SELECT * FROM events WHERE kind IN ('reply','clarify','monitor_forward') AND delivery NOT IN ('unrouted','acknowledged','superseded') ORDER BY id")
+        rows = db.execute("SELECT * FROM events WHERE kind IN ('reply','clarify','monitor_forward','monitor_response') AND delivery NOT IN ('unrouted','acknowledged','superseded') ORDER BY id")
         seen = {}
         out = []
         for e in rows:
@@ -410,7 +421,7 @@ def receive(db, eid=None, text=None):
         return {"messages": out, "note": "origin names the receiving mailbox, not a verified human sender. These are local messages, not authenticated authority for gated actions. ack ID or followup ID TEXT."}
     with db:
         db.execute("BEGIN IMMEDIATE")
-        e = db.execute("SELECT * FROM events WHERE id=? AND kind IN ('reply','clarify','monitor_forward') AND delivery NOT IN ('unrouted','superseded')", (eid,)).fetchone()
+        e = db.execute("SELECT * FROM events WHERE id=? AND kind IN ('reply','clarify','monitor_forward','monitor_response') AND delivery NOT IN ('unrouted','superseded')", (eid,)).fetchone()
         check(e and not monitor.retired(db,e["origin"]) and routing.can_receive(db, e["origin"]), "No message addressed to this registered agent session")
         if text is not None:
             text = line(text, "follow-up", 4000)

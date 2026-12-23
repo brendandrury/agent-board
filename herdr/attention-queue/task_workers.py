@@ -7,6 +7,7 @@ timeout takeover, automatic spending, or implicit termination of any process.
 from contextlib import contextmanager
 from datetime import datetime
 import json
+import re
 import uuid
 
 import monitor_launch
@@ -149,10 +150,18 @@ def _log(db, rid, action, terminal=None, created_ms=None):
                (rid,action,terminal,created_ms))
 
 
-def _reserve(db, sid, tier, rev, home, q):
+def selected_tier(tier,config_revision):
+    entry=next((t for t in monitor_launch.list_tiers() if t["id"]==tier),None)
+    _check(entry is not None,"Unknown tier; refresh before launching")
+    _check(entry["available"],entry.get("reason") or "Tier unavailable; no launch attempted")
+    _check(isinstance(config_revision,str) and re.fullmatch(r"[0-9a-f]{64}",config_revision)
+           and entry.get("configRevision")==config_revision,
+           "Launch configuration changed or selection is unpinned; refresh and choose the tier again")
+
+
+def _reserve(db, sid, tier, rev, home, q, config_revision):
     q.word(tier,"tier")
-    _check(any(t["id"]==tier and t["available"] for t in monitor_launch.list_tiers()),
-           "Tier unavailable or not configured; no launch attempted")
+    selected_tier(tier,config_revision)
     with _write(db):
         r = q.get(db,sid)
         version,context = _versions(db,sid)
@@ -169,12 +178,12 @@ def _reserve(db, sid, tier, rev, home, q):
         return rid,candidate
 
 
-def spawn(db, sid, tier, revision, home, q):
-    rid,candidate = _reserve(db,sid,tier,revision,home,q)
+def spawn(db, sid, tier, revision, home, q, config_revision):
+    rid,candidate = _reserve(db,sid,tier,revision,home,q,config_revision)
     # Durable reservation precedes the ONLY external call. A crash/timeout
     # cannot implicitly free it and allow a second child to be purchased.
     try:
-        result = monitor_launch.launch_worker(tier,rid,sid,candidate)
+        result = monitor_launch.launch_worker(tier,rid,sid,candidate,config_revision)
     except Exception:
         result = {}
     result = result if isinstance(result,dict) else {}
@@ -197,7 +206,7 @@ def spawn(db, sid, tier, revision, home, q):
     return dict(reservation=rid,state=effective,terminal=term,
                 message={"started":"Terminal started; worker has not claimed this task.",
                          "unknown":"Outcome unknown; reconcile the terminal before cancelling. Do not retry.",
-                         "failed":"Launch did not start. Check tier configuration.",
+                         "failed":"Launch did not start. Refresh and reselect the tier; check its configuration.",
                          "cancelled":"Late launch result recorded; the cancelled reservation stays closed."}[effective])
 
 
@@ -264,6 +273,7 @@ def parsers(sub):
     recurring.parsers(sub)
     ops = sub.add_parser("worker").add_subparsers(dest="worker_op",required=True)
     p = ops.add_parser("spawn"); p.add_argument("stream"); p.add_argument("tier"); p.add_argument("--revision",type=int,required=True)
+    p.add_argument("--config-revision",required=True,help="configRevision of the tier you selected")
     p = ops.add_parser("claim"); p.add_argument("candidate"); p.add_argument("--reservation",type=int,required=True)
     p.add_argument("--terminal",required=True); p.add_argument("--eligible",action="store_true",required=True)
     for op in ("cancel","leave","release","brief","history","finish"):
@@ -279,7 +289,7 @@ def run(db,args,q,home=None):
     if hasattr(args,"recurring_op"): return recurring.run(db,args,home,q)
     op = args.worker_op
     if op=="finish": return recurring.finish(db,args,home,q)
-    if op=="spawn": return spawn(db,args.stream,args.tier,args.revision,home,q)
+    if op=="spawn": return spawn(db,args.stream,args.tier,args.revision,home,q,args.config_revision)
     if op=="claim": return claim(db,args.candidate,args.reservation,args.terminal,args.eligible,home,q)
     if op=="brief": return brief(db,args.stream,args.actor,home,q)
     if op=="history":

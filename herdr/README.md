@@ -57,9 +57,12 @@ mkdir -p ~/.config/herdr-app/mods
 
 It expects the Herdr app's CLI at `~/.local/bin/herdr-app`, and `hc` in
 `~/.local/bin`, where Herdr's installer puts it. If your `hc` lives somewhere
-else, that folder has to be on the `PATH` of both Herdr and the agents it starts:
-each helper call looks `hc` up again, and a spawned agent that can't find it
-stops before it claims anything. `attention-queue/README.md`, `WORKFLOW.md`, `MONITOR-GUIDANCE.md` and
+else, write its absolute path, one line and nothing else, to
+`~/.config/herdr-attention-queue/hc-path`, and make that file yours with mode
+600. The pane and every agent it starts then use the same `hc`, whatever their
+`PATH` says. `PATH` alone is enough for reading the queue but not for spawning.
+Installing over an older copy upgrades it in place; an older installer refuses
+to overwrite a newer one, so it can't hide mail the older code doesn't know. `attention-queue/README.md`, `WORKFLOW.md`, `MONITOR-GUIDANCE.md` and
 `MONITOR-API.md` cover filing, the monitor and the command contracts. Evidence
 for a workstream has to be a Markdown file under `~/wt`, the same folder the
 Library reads reports from.
@@ -80,7 +83,8 @@ for Luna, Terra, Sol and Astra. Change the paths if your `claude` or `codex`
 lives somewhere else (`which claude`), and change the model ids to the ones your
 account has. Keep the long `--model` form: Roster reads the model from it. A tier
 whose program is missing shows as unavailable. The pane never swaps in another
-model.
+model: if you edit this file after picking a tier, the launch refuses and asks
+you to pick again.
 
 All eight tiers start disabled ("Normal-content access not reviewed for this
 route"). That's deliberate. Enable a tier only after you've checked that its
@@ -105,7 +109,7 @@ own shell functions.
 ## Tests
 
 ```sh
-node --test herdr/tests/mods.test.mjs herdr/library/tests/parse.test.mjs
+node --test herdr/tests/mods.test.mjs herdr/tests/roster.test.mjs herdr/tests/scan.test.mjs herdr/library/tests/parse.test.mjs
 cd herdr/attention-queue && /usr/bin/python3 -B -m unittest -q
 sh qa/native-check.sh && node --experimental-vm-modules qa/behavior.mjs
 ```

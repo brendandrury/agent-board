@@ -20,8 +20,10 @@ const base = {
 const ask = {id:"format", text:"Which format?", without:"Printed proof waits.", origin:"west", originBound:true, status:"open"};
 const legacy = {...ask,id:"cover",text:"Which cover?",origin:"south",originBound:false};
 const localNote = {id:2,ask:"cover",kind:"clarify",text:"Saved only; awaiting an initiating agent.",delivery:"unrouted",origin:"south",at:when};
+const cfgA="a".repeat(64),cfgB="b".repeat(64),cfgC="c".repeat(64);
 const vacant = {state:"vacant",holder:null,generation:4,lastSeen:null,successor:null,pending:0,reservation:null,recoverable:false,
-  tiers:[{id:"small",label:"Small",available:true},{id:"large",label:"Large",available:false,reason:"Launcher missing"}]};
+  tiers:[{id:"small",label:"Small",available:true,configRevision:cfgA},{id:"large",label:"Large",available:false,reason:"Launcher missing",configRevision:cfgC},
+    {id:"old-helper",label:"Unversioned",available:true},{id:"bad-rev",label:"Invalid revision",available:true,configRevision:"A".repeat(64)}]};
 const doc = {day:today, coverage:"Just the QA sample.", monitor:{...vacant}, streams:[
   {...base, asks:[legacy], events:[localNote]},
   {...base,id:"urgent",title:"Printing",lane:"interrupt",state:"blocked",fresh:"changed",asks:[{...ask,text:"Double-sided?"}]},
@@ -107,7 +109,7 @@ includes("Which format?", "Needs recheck");
 await click("recheck-urgent"); includes("Double-sided?"); await click("choose-urgent-format");
 view.editor.type("Don't close the stale ask.",cx);
 assert.ok(clickable("send-reply") && clickable("ask-question"), "Stale asks accept feedback without declaring them answered");
-includes("Evidence needs rechecking","wt/example.out/NOTES.md");
+includes("Evidence needs rechecking","wt/example.out/NOTES.md","Send question as note");
 await click("detail-back");
 await click("pickup-alpha"); view.editor.type("Unbound note",cx);
 includes("Queue feedback","Queuing it does not deliver it to an owner or answer an ask.");
@@ -200,8 +202,17 @@ await click("monitor-status");includes("Vacant","0 pending · generation 4");
 assert.ok(!clickable("monitor-spawn") && !clickable("tier-large") && !clickable("monitor-recover"));
 await click("agent-help");await click("agent-copy-register");assert.match(copied.at(-1),/monitor register MY-SLUG --generation 4 --eligible$/);
 await click("tier-small");
+assert.ok(!clickable("tier-old-helper") && !clickable("tier-bad-rev"));
+const outdatedMonitor=clickable("monitor-spawn");
+doc.monitor.tiers[0].configRevision=cfgB;await click("refresh");
+assert.ok(!clickable("monitor-spawn"),"Same tier id with new config requires a new monitor selection");
+outdatedMonitor({},cx);await drain();
+doc.monitor.tiers[0].configRevision=cfgA;await click("refresh");
+assert.ok(!clickable("monitor-spawn"),"An invalidated choice must not revive if the old token returns");
+doc.monitor.tiers[0].configRevision=cfgB;await click("refresh");await click("tier-small");
+outdatedMonitor({},cx);await drain();
 assert.equal(commands().length,start,"Opening, choosing a tier or copying commands must not dispatch anything");
-await click("monitor-spawn");assert.deepEqual(commands().at(-1),["monitor","spawn","small","--generation","4"]);
+await click("monitor-spawn");assert.deepEqual(commands().at(-1),["monitor","spawn","small","--generation","4","--config-revision",cfgB]);
 assert.ok(!clickable("monitor-spawn"),"Selecting the tier is required on each new request");
 doc.monitor={...vacant,state:"starting",successor:"candidate",launch:null,reservation:12};await click("refresh");
 includes("Reserved · terminal not confirmed"); assert.ok(!clickable("monitor-spawn"));
@@ -219,6 +230,8 @@ await click("agent-copy-handoff");assert.match(copied.at(-1),/monitor handoff SU
 await click("agent-copy-preview");assert.match(copied.at(-1),/monitor preview candidate --generation 5 --eligible$/);
 await click("agent-copy-accept");assert.match(copied.at(-1),/monitor accept candidate --generation 5$/);
 await click("agent-copy-leave");assert.match(copied.at(-1),/monitor leave --as on-duty --generation 5$/);
+doc.monitor.successor=null;await click("refresh");await click("agent-copy-launch-successor");
+assert.match(copied.at(-1),/monitor spawn TIER-ID --as on-duty --generation 5 --config-revision SELECTED-TIER-CONFIG-REVISION$/);
 await click("inbox-alpha");includes("Awaiting monitor","Pending monitor review","Sample feedback");
 assert.ok(!text().includes("This ask was answered."));
 await click("detail-back");assert.ok(!clickable("ask-alpha-format-write"));includes("1 pending monitor review");
@@ -277,9 +290,14 @@ await click("urgency-stream");assert.deepEqual(commands().at(-1),["urgency","fre
 assert.equal(commands().length,untouched+2,"Flags have no secondary launch or dispatch");
 await click("worker-open");assert.ok(!clickable("worker-spawn")&&!clickable("worker-tier-large"));
 await click("worker-tier-small");assert.equal(commands().length,untouched+2);
+assert.ok(!clickable("worker-tier-old-helper") && !clickable("worker-tier-bad-rev"));
+const outdatedWorker=clickable("worker-spawn");doc.monitor.tiers[0].configRevision=cfgC;await click("refresh");
+assert.ok(!clickable("worker-spawn"),"Same tier id with new config requires a new worker selection");
+outdatedWorker({},cx);await drain();assert.equal(commands().length,untouched+2);
+await click("worker-tier-small");
 w.revision=21;await click("refresh");assert.ok(!clickable("worker-spawn"),"Old selection cannot launch across revisions");
 await click("worker-open");await click("worker-tier-small");let spawn=clickable("worker-spawn");spawn({},cx);spawn({},cx);await drain();
-assert.deepEqual(commands().at(-1),["worker","spawn","free","small","--revision","21"]);assert.equal(commands().length,untouched+3);
+assert.deepEqual(commands().at(-1),["worker","spawn","free","small","--revision","21","--config-revision",cfgC]);assert.equal(commands().length,untouched+3);
 Object.assign(w,{revision:22,state:"launching",reservation:31,tier:"small",available:false});
 await click("refresh");includes("Launch reserved · not claimed");assert.ok(!clickable("worker-open")&&!clickable("worker-spawn"));
 Object.assign(w,{state:"started",terminal:"t99"});await click("refresh");includes("Agent started · ownership not claimed","t99","reservation 31");
@@ -289,6 +307,11 @@ assert.deepEqual(commands().at(-1),["worker","cancel","free","--reservation","32
 for (const state of ["unknown","claimed","assigned"]) {
   Object.assign(w,{state,available:true,unassigned:false});await click("refresh");assert.ok(!clickable("worker-open")&&!clickable("worker-spawn"));
 }
+Object.assign(work,{reportedOwner:"Shift lead Nora",owner:"worker-mailbox"});Object.assign(w,{state:"claimed",holder:"worker-mailbox"});
+await click("refresh");includes("Shift lead Nora","Claimed by worker","worker-mailbox");
+await click("detail-back");await click("tab-all");await click("f-All");
+for (const term of ["Shift lead Nora","worker-mailbox"]) {view.search.type(term,cx);assert.ok(byId(tree(),"all-free"),"Find by "+term);}
+view.search.type("",cx);await click("all-free");delete work.reportedOwner;work.owner="Unassigned";w.holder=null;
 Object.assign(w,{state:"unassigned",unassigned:true,available:true,reservation:null});
 for (const [state,fresh] of [["parked","current"],["scheduled","current"],["complete","current"],["moving","stale"]]) {
   Object.assign(work,{state,fresh});await click("refresh");assert.ok(!clickable("worker-open")&&!clickable("worker-spawn"));
@@ -310,7 +333,7 @@ assert.ok(!text().includes("Spawn agent…"));
 await click("worker-open");await click("worker-tier-small");includes("Spawn Small reviewer","does not transfer ownership");
 assert.equal(commands().length,beforeReview,"Opening/choosing a reviewer tier never starts an agent or monitor");
 await click("worker-spawn");
-assert.deepEqual(commands().at(-1),["worker","spawn","free","small","--revision","51"]);
+assert.deepEqual(commands().at(-1),["worker","spawn","free","small","--revision","51","--config-revision",cfgC]);
 Object.assign(w,{state:"started",terminal:"t90",reservation:39,available:false});await click("refresh");
 includes("Reviewer started · review not claimed","t90","editor-north");assert.ok(!clickable("worker-open"));
 Object.assign(w,{state:"claimed",holder:"review-west"});await click("refresh");includes("Reviewer claimed this run · editor unchanged","review-west","editor-north");
