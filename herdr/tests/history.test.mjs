@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, realpathSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { load, context, textOf, find } from "./stubs.mjs";
 
 const { default: Roster } = await load("agent-roster/main.js");
@@ -127,13 +127,29 @@ test("history: each session resumes in its folder, naming a non-default profile'
   const by = new Map(r.view.visible.map((x) => [x.id, x.resume]));
   assert.equal(by.get(id(1)), `cd ${API} && CLAUDE_CONFIG_DIR=/h/.claude-work claude --resume ${id(1)}`);
   assert.equal(by.get(id(2)), `cd ${API} && CLAUDE_CONFIG_DIR=/h/.claude-home claude --resume ${id(2)}`);
-  assert.equal(by.get(id(3)), `cd ${API} && claude --resume ${id(3)}`);
-  assert.equal(by.get(id(4)), `cd ${API} && claude --resume ${id(4)}`);
+  assert.equal(by.get(id(3)), `cd ${API} && env -u CLAUDE_CONFIG_DIR claude --resume ${id(3)}`);
+  assert.equal(by.get(id(4)), `cd ${API} && env -u CLAUDE_CONFIG_DIR claude --resume ${id(4)}`);
   assert.equal(by.get(id(5)), "", "folder name and recorded folder disagree");
-  assert.equal(by.get(id(11)), `cd ${WEB} && codex resume ${id(11)}`);
+  assert.equal(by.get(id(11)), `cd ${WEB} && env -u CODEX_HOME codex resume ${id(11)}`);
   assert.equal(by.get(id(12)), `cd ${WEB} && CODEX_HOME=/h/.codex-review codex resume ${id(12)}`);
   assert.equal(by.get(id(14)), "", "no folder recorded");
   assert.equal(by.get(id(15)), `cd ${WEB} && CODEX_HOME=/h/.codex-spare codex resume ${id(15)}`);
+});
+
+test("history: odd profile names resume quoted, and a relative folder gets no line", async () => {
+  const home = fixture();
+  claude(home, ".claude-work space", 21, { title: "Spaced profile", day: 22 });
+  rollout(home, ".codex-旅行", 22, { day: 22 });
+  // A relative folder that happens to exist where the scan runs must not become a cd.
+  rollout(home, ".codex", 23, { day: 22, cwd: relative(process.cwd(), WEB) || "." });
+  const r = roster(home);
+  await r.press("ro-mode-history");
+  r.draw();
+  const by = new Map(r.view.visible.map((x) => [x.id, x]));
+  assert.equal(by.get(id(21)).resume, `cd ${API} && CLAUDE_CONFIG_DIR='/h/.claude-work space' claude --resume ${id(21)}`);
+  assert.equal(by.get(id(22)).resume, `cd ${WEB} && CODEX_HOME='/h/.codex-旅行' codex resume ${id(22)}`);
+  assert.equal(by.get(id(23)).resume, "");
+  assert.equal(by.get(id(23)).resumeWhy, "its recorded folder isn't an absolute path");
 });
 
 test("history: search covers title, model, folder and id", async () => {

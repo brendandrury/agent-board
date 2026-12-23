@@ -195,10 +195,16 @@ you press Automated. The detail gives the command that resumes a session, when
 its folder is known and still exists: `claude --resume <id>` or
 `codex resume <id>`, with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set first when the
 session belongs to a profile folder other than `~/.claude` or `~/.codex`. A
-session open in a live terminal offers Go to instead. Needs `python3` on Herdr's
-PATH. It reads the first and last 64 KB of each session file under
-`~/.claude*/projects` and `~/.codex*/sessions`, writes nothing, and passes no
-conversation text to the pane.
+session open in a live terminal offers Go to instead. Needs `python3` on Herdr's PATH.
+
+What History reads and shows: the first and last 64 KB of each session file
+under `~/.claude*/projects`, `~/.codex*/sessions` and `~/.codex*/archived_sessions`,
+up to 1 MiB of a Codex file's first line, and Codex's `session_index.jsonl`. It
+writes nothing. The pane gets metadata, meaning ids, models, folders, branches,
+times, sizes and a title, but not your prompts or the replies. The title can
+be one you set, the title or summary Claude Code writes for a session, or Codex's
+thread name. Those last three are generated from the conversation, so a title
+can say what the session was about.
 
 ## Using it
 

@@ -161,13 +161,24 @@ function resumeCommand(L) {
   return `cd ${quote(dir)} && claude --resume ${id}`;
 }
 
-// The line that resumes a session found on disk, or "" when its folder is not known. A
-// profile other than the default is named by its config folder, so the tool looks for the
-// session there: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex.
+// Why a session found on disk gets no resume line although its folder was recorded, or "".
+// The line has to cd into an absolute folder, and the profile has to be one folder name
+// directly under home.
+function historyBlocked(s) {
+  if (!s.resume_cwd) return "";
+  if (!s.resume_cwd.startsWith("/")) return "its recorded folder isn't an absolute path";
+  if (!/^\.(claude|codex)[^\/\x00-\x1f\x7f]*$/.test(s.profile ?? "")) return "its profile folder can't be named safely";
+  return "";
+}
+
+// The line that resumes a session found on disk, or "". It always names the profile the
+// session was recorded under, so an exported CLAUDE_CONFIG_DIR or CODEX_HOME can't send it
+// to another one: the default folder unsets the variable, any other folder sets it.
 function historyResume(s) {
-  if (!s.resume_cwd || !/^\.(claude|codex)[\w.-]*$/.test(s.profile ?? "")) return "";
+  if (!s.resume_cwd || historyBlocked(s)) return "";
   const codex = s.agent === "codex";
-  const env = s.profile === (codex ? ".codex" : ".claude") ? "" : `${codex ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"}=${quote(`${home()}/${s.profile}`)} `;
+  const name = codex ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  const env = s.profile === (codex ? ".codex" : ".claude") ? `env -u ${name} ` : `${name}=${quote(`${home()}/${s.profile}`)} `;
   return `cd ${quote(s.resume_cwd)} && ${env}${codex ? "codex resume" : "claude --resume"} ${s.id}`;
 }
 
@@ -575,6 +586,7 @@ export default class Roster extends View {
         gone: Boolean(s.gone),
         // Resuming a session that is open elsewhere would have two agents writing one record.
         resume: live ? "" : historyResume(s),
+        resumeWhy: live ? "" : historyBlocked(s),
         recent: !live && now - s.ended < 10 * 60000,
       };
     });
@@ -1098,7 +1110,7 @@ export default class Roster extends View {
       ["Last active", r.since ? when(r.since, now) : ""],
       ["Size", r.size >= 1048576 ? `${(r.size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(r.size / 1024))} KB`],
       ["Session", r.id],
-      ["Resume", r.resume || (r.live ? "" : `No resume line: ${r.gone ? "its folder no longer exists" : "the folder it was filed under is not recorded"}`)],
+      ["Resume", r.resume || (r.live ? "" : `No resume line: ${r.gone ? "its folder no longer exists" : r.resumeWhy || "the folder it was filed under is not recorded"}`)],
     ].filter(([, value]) => value);
     const detail = (r, place) => {
       const box = v_flex().id(`${place}-${r.address}`).gap(px(5)).text_size(px(11)).line_height(`${px(15)}px`);
