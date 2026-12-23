@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Agent roster",
+  "focusable": true,
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 860, "height": 0.8 },
+  "palette": [
+    { "title": "Agent roster", "command": "mod.open", "args": { "name": "agent-roster" }, "words": "agents terminals who model role task" },
+    { "title": "Agent roster beside this pane", "command": "pane.split", "args": { "direction": "right", "mod": "agent-roster" }, "words": "agents terminals split" },
+    { "title": "Agent roster in its own tab", "command": "tab.new", "args": { "mod": "agent-roster", "name": "Roster" }, "words": "agents terminals tab" }
+  ]
+}

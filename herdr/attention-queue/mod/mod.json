@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Tasks & Asks",
+  "focusable": true,
+  "overlay": { "kind": "popup", "at": "top", "offset": 36, "width": 0.92, "height": 0.84 },
+  "palette": [
+    { "title": "Tasks & Asks", "command": "mod.open", "args": { "name": "attention-queue" }, "words": "attention queue tasks asks needs me decisions workstreams priorities tracker" },
+    { "title": "Tasks & Asks beside this pane", "command": "pane.split", "args": { "direction": "right", "mod": "attention-queue" }, "words": "attention queue tasks asks workstream tracker split" },
+    { "title": "Tasks & Asks in its own tab", "command": "tab.new", "args": { "mod": "attention-queue", "name": "Tasks & Asks" }, "words": "attention queue tasks asks workstream tracker tab" }
+  ]
+}

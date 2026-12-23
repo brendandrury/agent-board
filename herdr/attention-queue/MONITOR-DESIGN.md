@@ -1,0 +1,11 @@
+# Tasks & Asks · monitor design
+
+The design brief behind the monitor. See [MONITOR-API.md](MONITOR-API.md) for implementation and [MONITOR-GUIDANCE.md](MONITOR-GUIDANCE.md) for monitor judgment.
+
+**The pane owns the inbox; the monitor is the agent on duty.** Persist each new comment once, with its original workstream, wording and source. A comment remains pending until there is a recorded disposition: delivered to a live owner, referred to the overseer to find an owner, filed as feedback on a finished task, or returned to the user for clarification. A receipt names the destination and reason. Durable project memory has its own retention and content rules; filing there isn't automatic. Do not replay old local-only comments or treat routing as permission to perform the work.
+
+**Controls.** A status button shows the verified monitor, last check-in and pending count. A fresh agent may register *itself* for a vacant role using its verified session identity; merely clicking a button, claiming an alias or having a PID isn't registration. When no eligible monitor is serving, show **Spawn monitor…**, with locally configured tier choices. Explicitly releasing the role leaves the inbox intact. A hidden pane or a finished turn does not imply retirement. A slow/missing check-in is distinct from a confirmed exit; make a deliberate, fenced recovery available rather than silently running two monitors.
+
+**Handoff before compaction.** The current monitor nominates or launches a successor. The successor proves identity, opens the durable backlog and accepts. Only then does one transaction transfer the role to a new generation. Reject writes by the old generation; a failed launch keeps the current monitor on duty if available. On an unexpected exit, leave unacknowledged items recoverable without blindly resending uncertain deliveries. No automatic spending or agent launch just because the inbox is nonempty.
+
+**Portable launch configuration.** Each machine maps its tier choices to its own programs: configured labels and installed program/argument lists, not shell aliases or fixed model names in the code. Disable unavailable choices instead of silently substituting another model. Test vacancy, competing registrations, at-limit handoff, crash during delivery, voluntary departure, no configured program, and a clean home with no aliases.

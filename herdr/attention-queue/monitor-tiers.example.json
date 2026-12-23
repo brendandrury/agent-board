@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "cwd": "~",
+  "guidance": "~/.config/herdr-app/mods/attention-queue/MONITOR-GUIDANCE.md",
+  "tiers": [
+    {"id":"haiku","label":"Haiku (5.5)","argv":["~/.local/bin/claude","--model","claude-haiku-5-5"]},
+    {"id":"sonnet","label":"Sonnet (5.6)","argv":["~/.local/bin/claude","--model","claude-sonnet-5-6"]},
+    {"id":"opus","label":"Opus (5.6)","argv":["~/.local/bin/claude","--model","claude-opus-5-6"]},
+    {"id":"fable","label":"Fable (5.2)","argv":["~/.local/bin/claude","--model","claude-fable-5-2"]},
+    {"id":"luna","label":"Luna (6)","argv":["/opt/homebrew/bin/codex","--model","gpt-6-luna"],"codex_program":"/opt/homebrew/bin/codex","codex_no_daemon":true},
+    {"id":"terra","label":"Terra (6.1)","argv":["/opt/homebrew/bin/codex","--model","gpt-6.1-terra"],"codex_program":"/opt/homebrew/bin/codex","codex_no_daemon":true},
+    {"id":"sol","label":"Sol (6.2)","argv":["/opt/homebrew/bin/codex","--model","gpt-6.2-sol"],"codex_program":"/opt/homebrew/bin/codex","codex_no_daemon":true},
+    {"id":"astra","label":"Astra (6.3)","argv":["/opt/homebrew/bin/codex","--model","gpt-6.3-astra"],"codex_program":"/opt/homebrew/bin/codex","codex_no_daemon":true}
+  ]
+}

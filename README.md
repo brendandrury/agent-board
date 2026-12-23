@@ -410,6 +410,18 @@ characters. Your home directory, whole tool profiles, credential directories
 and session-log folders are skipped. Models in `review_withhold_models` can't
 be used to read memory. Nothing runs until you click.
 
+## Herdr panes
+
+If you run your sessions in Herdr, `herdr/` has four Herdr mods that put parts of
+the board next to the terminals. **Roster** lists the live terminals and shows
+the board's filing for each one. **Tickets** reads a Jira snapshot. **Library**
+lists the Markdown your agents leave behind. **Tasks & Asks** tracks
+workstreams and the decisions they're waiting on, with a Spawn picker for the
+model tiers you configure (the example has eight). They need no shell aliases:
+each tier is a plain `claude` or `codex` command line. They're a
+work-in-progress trial and some of the UI is a stopgap. Install steps, tier
+setup and tests are in [herdr/README.md](herdr/README.md).
+
 ## What the classifier sees
 
 - **Turns only.** It gets conversation turns: what you typed and what the agent

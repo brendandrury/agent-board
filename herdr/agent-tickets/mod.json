@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "My tickets",
+  "focusable": true,
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 820, "height": 0.8 },
+  "palette": [
+    { "title": "My tickets", "command": "mod.open", "args": { "name": "agent-tickets" }, "words": "jira tickets status pr needs me" },
+    { "title": "My tickets beside this pane", "command": "pane.split", "args": { "direction": "right", "mod": "agent-tickets" }, "words": "jira tickets split" },
+    { "title": "My tickets in its own tab", "command": "tab.new", "args": { "mod": "agent-tickets", "name": "Tickets" }, "words": "jira tickets tab" }
+  ]
+}

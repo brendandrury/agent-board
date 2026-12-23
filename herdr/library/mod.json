@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Library",
+  "focusable": true,
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 0.94, "height": 0.85 },
+  "palette": [
+    { "title": "Library", "command": "mod.open", "args": { "name": "library" }, "words": "documents reports notes memory markdown read unread" },
+    { "title": "Library beside this pane", "command": "pane.split", "args": { "direction": "right", "mod": "library" }, "words": "documents reports notes split" },
+    { "title": "Library in its own tab", "command": "tab.new", "args": { "mod": "library", "name": "Library" }, "words": "documents reports notes tab" }
+  ]
+}
