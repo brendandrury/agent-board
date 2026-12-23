@@ -27,7 +27,7 @@ class InstallerGeneration(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.run_installer().returncode,0)
             self.assertTrue((self.dest/V2).is_file())
-            # 12b1430 and b65a127 proceed on existing non-symlink dirs only
+            # Legacy v1 installers proceed on existing non-symlink dirs only
             # when (dest / V1).is_file(). Neither should see an accepted marker.
             self.assertFalse((self.dest/V1).is_file())
 
