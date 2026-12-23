@@ -180,6 +180,26 @@ that has gone quiet and shows no recap yet, because the recap arrives some
 minutes after the status does. Codex terminals and shells are never read.
 A read has not been timed in the live app.
 
+## Show ended and History
+
+**Show ended.** Adds the finished terminals Herdr still remembers below the live
+ones, marked with a square and "ended" (not "done", which is a live agent you
+haven't looked at). Off by default and remembered. They're read with
+`hc ls --all` and `hc get`, because a mod's `terminals()` lists live ones only.
+What Herdr keeps varies: many have no title, model or way to resume.
+
+**History.** Switches the Roster to the Claude Code and Codex sessions on disk,
+including ones Herdr has forgotten: title, model, folder, profile and last
+activity, 100 to a page, searchable. Headless and subagent runs are hidden until
+you press Automated. The detail gives the command that resumes a session, when
+its folder is known and still exists: `claude --resume <id>` or
+`codex resume <id>`, with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set first when the
+session belongs to a profile folder other than `~/.claude` or `~/.codex`. A
+session open in a live terminal offers Go to instead. Needs `python3` on Herdr's
+PATH. It reads the first and last 64 KB of each session file under
+`~/.claude*/projects` and `~/.codex*/sessions`, writes nothing, and passes no
+conversation text to the pane.
+
 ## Using it
 
 - Click a row to select it and see its detail. When the detail is under the
@@ -195,8 +215,9 @@ A read has not been timed in the live app.
 
 ## What it reads and changes
 
-It runs no program, reaches no network, types into no terminal and sets no
-label of its own. It does not publish an agent order, so `⌘]` and `⌘[` keep
+It reaches no network, types into no terminal and sets no label of its own. It
+runs two things, both read-only: `hc ls --all` and `hc get` while ended terminals
+are shown, and a `python3` helper when History is opened or refreshed. It does not publish an agent order, so `⌘]` and `⌘[` keep
 following the Agents panel. The two things it keeps are whether "Expand all" is
 on and whether done rows are hidden.
 
@@ -217,11 +238,11 @@ What it changes is what the buttons do: which terminal is shown, a peek, a pin
 ## Try it
 
 The folder name has to be `agent-roster`, because the command-palette entries
-use that name. Installing or updating is copying two files:
+use that name. Installing or updating is copying three files:
 
 ```sh
 mkdir -p ~/.config/herdr-app/mods/agent-roster
-cp herdr/agent-roster/main.js herdr/agent-roster/mod.json ~/.config/herdr-app/mods/agent-roster/
+cp herdr/agent-roster/main.js herdr/agent-roster/history.js herdr/agent-roster/mod.json ~/.config/herdr-app/mods/agent-roster/
 herdr-app check ~/.config/herdr-app/mods/agent-roster
 ```
 
@@ -329,6 +350,6 @@ At the top of `main.js`:
 
 ## Files
 
-- `main.js`, `mod.json`: the mod.
+- `main.js`, `history.js`, `mod.json`: the mod. `history.js` is the History scan.
 - `jsconfig.json`: editor settings. `herdr-app check` writes `gpui-kit.d.ts`
   next to it, which is ignored here.

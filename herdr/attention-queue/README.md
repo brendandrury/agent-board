@@ -48,6 +48,8 @@ aq schedule engine-retirement 2027-01-10           # only when actually requeste
 aq inbox                                          # does not acknowledge
 aq followup 123 'Here is the evidence you asked for.'  # or: aq ack 123
 aq withdraw engine-retirement pick-window 'Superseded by the new plan'
+# If a previous agent filed the question, its current workstream editor can retire it as moot:
+aq editor retire-ask engine-retirement pick-window 'No window is needed after cancellation' --as MY-SLUG --source wt/example.out/STATUS.md
 ```
 
 There is no ambient listener that interprets arbitrary speech. The agent you tell records the workstream/date. `track` creates a stream, `ask` adds an independently addressed ask, and `review` deliberately checks a report. The original filer is the first editor; once a named successor accepts an offer, that successor can `review` or `upsert` the same stream. Keep its original `origin` on an upsert. Existing ask IDs, wording and mailboxes are immutable, and omitted asks are kept. For inspection, `aq view` returns the pane's projection.

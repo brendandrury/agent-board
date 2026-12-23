@@ -7,10 +7,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // An element that accepts any builder call and keeps what was put in it.
 function element() {
-  const kids = [];
-  const self = new Proxy({ kids }, {
+  const kids = [], meta = {};
+  const self = new Proxy({ kids, meta }, {
     get(target, key) {
       if (key === "kids") return kids;
+      if (key === "meta") return meta;
+      if (key === "id") return (v) => (meta.id = v, self);
+      if (key === "on_click") return (f) => (meta.click = f, self);
       if (key === "then") return undefined;
       if (key === "child") return (c) => (kids.push(c), self);
       if (key === "children") return (cs) => (kids.push(...cs), self);
@@ -22,6 +25,7 @@ function element() {
 }
 
 // Every string drawn under an element.
+export const find = (el, id) => (el?.meta?.id === id ? el : (el?.kids ?? []).reduce((hit, k) => hit ?? find(k, id), null));
 export const textOf = (el) => (typeof el === "string" ? el : el?.kids ? el.kids.map(textOf).join("\n") : "");
 
 globalThis.fake = { element, inputs: [], calls: [], spaces: [], files: {}, shared: {} };
@@ -42,8 +46,9 @@ const MODULES = {
     export const run = (name, args) => { fake.calls.push([name, args]); };
     // Like the real one: null if absent, rejects if unreadable (an Error put in fake.files).
     export const readTextFile = async (p) => { const f = fake.files[p] ?? null; if (f instanceof Error) throw f; return f; };
-    export const exec = async () => ({ code: 0, stdout: "" });
-    export const closeOverlay = () => {}, nextCommand = () => new Promise(() => {}), checking = () => true, window = () => null, terminalRows = () => null;`,
+    export const exec = async (...a) => (fake.exec ? fake.exec(...a) : { code: 0, stdout: "" });
+    export const hc = async (args) => (fake.hc ? fake.hc(args) : { code: 0, stdout: "" });
+    export const closeOverlay = () => {}, nextCommand = () => new Promise(() => {}), checking = () => fake.checking ?? true, window = () => null, terminalRows = () => null;`,
 };
 
 registerHooks({

@@ -9,19 +9,26 @@
 // row. Rows keep their height throughout. "Hide Done" takes the done rows off the list,
 // except any marked as waiting on you.
 //
-// It reads and shows. It runs no program, reaches no network, types into no terminal
-// and sets no label itself. Outside its folder it reads the claimed-names file, the
-// agent board's sessions file and the selected terminal's screen. Its buttons run Herdr
-// commands (pane.focus, terminal.peek, terminal.pin) and one writes the clipboard. It
-// does not publish an agent order: the Agents panel keeps that. The one thing it
-// keeps is whether "Expand all" is on and whether done rows are hidden, in Herdr's
-// shared state.
+// "Show ended" adds the finished terminals Herdr still remembers, below the live ones.
+// "History" switches to every Claude Code and Codex session on disk, including ones Herdr
+// has forgotten (history.js), in pages, with the line that resumes each one.
+//
+// It reads and shows. It reaches no network, types into no terminal and sets no label
+// itself. It runs two things, both read-only: `hc ls --all` and `hc get` while ended
+// terminals are shown, and a python3 helper when History is opened or refreshed. Outside
+// its folder it reads the claimed-names file, the agent board's sessions file, the
+// selected terminal's screen and, through the helper, the session folders. Its buttons run
+// Herdr commands (pane.focus, terminal.peek, terminal.pin) and one writes the clipboard.
+// It does not publish an agent order: the Agents panel keeps that. The one thing it keeps
+// is whether "Expand all" is on, whether done rows are hidden and whether ended ones are
+// shown, in Herdr's shared state.
 // Opens as a popup (`mod.open`) or as a pane (`pane.split {mod}`, `tab.new {mod}`).
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import * as fs from "fs/promises";
-import { agents, terminals, panes, spaces, focused, run, theme, settings, props, shared, setShared, closeOverlay, nextCommand, readTextFile, terminalRows, home, checking } from "herdr";
+import { agents, terminals, panes, spaces, focused, run, theme, settings, props, shared, setShared, closeOverlay, nextCommand, readTextFile, terminalRows, home, checking, hc, exec } from "herdr";
+import { SCAN_PY, parseScan, PAGE } from "./history.js";
 
 // With no task label, the task column shows the terminal's own title, dimmer.
 const TITLE_AS_TASK = true;
@@ -39,10 +46,15 @@ const ROW = 20;
 const EXPANDED = "agent-roster.expanded";
 // Whether "Hide Done" is on, shared the same way.
 const HIDE_DONE = "agent-roster.hideDone";
+// Whether "Show ended" is on, shared the same way.
+const SHOW_ENDED = "agent-roster.showEnded";
+// How old a history listing may be before opening History reads the folders again.
+const HISTORY_STALE = 2 * 60000;
 
 // Sort order, most urgent first; a terminal that reports no status comes last.
 const RANK = { blocked: 0, working: 1, done: 2, idle: 3 };
-const WORD = { blocked: "needs you", working: "working", done: "done", idle: "idle" };
+// "ended" is a finished terminal. "done" is a live agent waiting to be looked at.
+const WORD = { blocked: "needs you", working: "working", done: "done", idle: "idle", ended: "ended" };
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
 const text = (v) => (typeof v === "string" ? v.trim() : "");
@@ -149,6 +161,30 @@ function resumeCommand(L) {
   return `cd ${quote(dir)} && claude --resume ${id}`;
 }
 
+// The line that resumes a session found on disk, or "" when its folder is not known. A
+// profile other than the default is named by its config folder, so the tool looks for the
+// session there: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex.
+function historyResume(s) {
+  if (!s.resume_cwd || !/^\.(claude|codex)[\w.-]*$/.test(s.profile ?? "")) return "";
+  const codex = s.agent === "codex";
+  const env = s.profile === (codex ? ".codex" : ".claude") ? "" : `${codex ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"}=${quote(`${home()}/${s.profile}`)} `;
+  return `cd ${quote(s.resume_cwd)} && ${env}${codex ? "codex resume" : "claude --resume"} ${s.id}`;
+}
+
+// The session ids open in a live terminal, as id -> address: the revive hook's label, or
+// "resume <id>" on the command line.
+function openSessions(list) {
+  const open = new Map();
+  for (const t of list) {
+    if (t.state !== "live") continue;
+    if (t.labels?.["revive.session"]) open.set(t.labels["revive.session"], t.address);
+    const argv = Array.isArray(t.foreground?.argv) ? t.foreground.argv : [];
+    const at = argv.findIndex((a) => a === "resume" || a === "--resume");
+    if (at >= 0 && typeof argv[at + 1] === "string") open.set(argv[at + 1], t.address);
+  }
+  return open;
+}
+
 // The board's sessions file as session id -> what the detail shows. A session the
 // board has not filed still has a folder, a branch and PRs.
 function boardIndex(doc) {
@@ -218,10 +254,17 @@ function fieldsOf(r, homeDir) {
   const out = [];
   if (b?.next) out.push(["Next", b.next]);
   if (b?.workstream) out.push(["Workstream", b.workstream]);
-  if (b?.status || b?.awaiting) out.push(["Board status", [b.status, b.awaiting ? "waiting on you" : ""].filter(Boolean).join(", ")]);
+  // The board's file can be days old, so what it says carries its date.
+  if (b?.status || b?.awaiting) out.push(["Board status", [b.status, b.awaiting ? "waiting on you" : "", b.filed ? `filed ${when(b.filed, Date.now())}` : ""].filter(Boolean).join(", ")]);
   if (r.folder) out.push(["Folder", `${tilde(r.folder, homeDir)}${r.branch ? `, on ${r.branch}` : ""}`]);
   else if (r.branch) out.push(["Branch", r.branch]);
   if (r.prs.length) out.push(["PRs", r.prs.map((n) => `#${n}`).join("  ")]);
+  if (r.ended) {
+    const e = r.ended;
+    out.push(["Ended", [r.since ? when(r.since, Date.now()) : "", e.reason, e.signal ? `signal ${e.signal}` : e.code ? `exit ${e.code}` : ""].filter(Boolean).join(", ")]);
+    if (e.started && r.since) out.push(["Ran for", ago(r.since - e.started)]);
+    if (r.parent) out.push(["Started by", r.parent]);
+  }
   if (r.resume) out.push(["Resume", r.resume]);
   return out;
 }
@@ -271,7 +314,7 @@ function describe(t, { agent: a, pane, names, homeDir, board }) {
     claude: /claude/i.test(String(a?.app ?? t.report?.app ?? L["revive.agent"] ?? t.program?.key ?? t.foreground?.name ?? "claude")),
   };
   // For the hover: where it sits (space / tab) and what it last said it was doing.
-  r.note = [L.where, r.msg, r.waiting === "board" ? "the board has it waiting on you" : ""].filter(Boolean).join(" \u00b7 ");
+  r.note = [L.where, r.msg, r.waiting === "board" ? `the board has it waiting on you${filed.filed ? ` (filed ${when(filed.filed, Date.now())})` : ""}` : ""].filter(Boolean).join(" \u00b7 ");
   r.hay = [r.name, r.model, persona, r.role, r.task, WORD[status] ?? "no status", status, r.address, L.where, r.waiting ? "waiting you" : ""].filter(Boolean).join(" ").toLowerCase();
   return r;
 }
@@ -281,6 +324,18 @@ function describe(t, { agent: a, pane, names, homeDir, board }) {
 // session the board filed, one with a recap on screen, one with only a title, a shell.
 // A live window never shows them.
 const sample = (now) => ({
+  ended: [
+    { address: "t6", state: "finished", name: "old-worker", cwd: "/home/kim/api", title: "Port the parser", created_ms: now - 7200000, finished_ms: now - 3600000, reason: "killed", exit_code: 0, parent: "t1", labels: { role: "builder", "revive.agent": "claude", "revive.session": "00000000-0000-4000-8000-000000000006", "revive.cwd": "/home/kim/api", "revive.flags": "[\"--model\",\"us.anthropic.claude-opus-5-5\"]" } },
+    { address: "t7", state: "finished", cwd: "/home/kim", finished_ms: now - 60000, reason: "exited", exit_code: 1, labels: {} },
+  ],
+  history: {
+    leftOut: 1, unreadable: 1,
+    sessions: [
+      { agent: "claude", profile: ".claude-work", id: "00000000-0000-4000-8000-000000000001", title: "Review the port", cwd: "/home/kim/api", resume_cwd: "/home/kim/api", model: "claude-opus-5-5", branch: "port-loader", auto: false, started: now - 7200000, ended: now - 60000, size: 52000 },
+      { agent: "codex", profile: ".codex", id: "00000000-0000-4000-8000-000000000008", title: "", cwd: "", resume_cwd: "", model: "gpt-6.3-astra", branch: "", auto: false, started: now - 90000000, ended: now - 86400000, size: 2400000 },
+      { agent: "claude", profile: ".claude", id: "00000000-0000-4000-8000-000000000009", title: "Classify", cwd: "/home/kim", resume_cwd: "/home/kim", model: "claude-haiku-5-5", branch: "", auto: true, started: now - 9000000, ended: now - 8999000, size: 900 },
+    ],
+  },
   terminals: [
     { address: "t1", state: "live", title: "\u2733 Review the port", foreground: { cwd: "/home/kim/api" }, labels: { name: "Ada", model: "us.anthropic.claude-fable-5-2", role: "reviewer", task: "review the loader port", where: "api / review", "herdr.pinned": "1", "revive.agent": "claude", "revive.session": "00000000-0000-4000-8000-000000000001", "revive.cwd": "/home/kim/my api" }, status: "blocked", report: { msg: "Allow Bash?" } },
     { address: "t2", state: "live", name: "helper", parent: "t1", title: "Fix the failing test | api", cwd: "/home/kim/api", labels: { "revive.flags": "[\"--model\",\"gpt-6.3-astra\"]", where: "~ / 1" }, status: "working" },
@@ -315,6 +370,22 @@ export default class Roster extends View {
     // Recaps read off screens, by address: { key: the status it was read at, at, value }.
     this.recaps = new Map();
     this.copied = null;
+    // "live" or "history". Not kept: the roster opens on what is running now.
+    this.mode = "live";
+    // Ended terminals as `hc get` gives them; null until asked for.
+    this.ended = null;
+    this.endedError = null;
+    this.endedSeen = new Map();
+    this.loadingEnded = false;
+    // What the history helper found, and when.
+    this.sessions = null;
+    this.history = { leftOut: 0, unreadable: 0 };
+    this.historyError = null;
+    this.reading = false;
+    this.readAt = 0;
+    this.auto = false;
+    this.page = 0;
+    this.pageOf = "";
     this.visible = [];
     this.cur = null;
     this.beside = false;
@@ -329,10 +400,14 @@ export default class Roster extends View {
       this.query = value;
       cx.notify();
     });
-    this.input.on("submit", () => this.go(this.target()));
+    this.input.on("submit", (_e, cx) => this.go(this.target(), cx));
     // The "for" column counts minutes, and a recap shows up on a screen without any
     // word from Herdr; everything else re-renders on Herdr's own changes.
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => {
+      cx.notify();
+      if (shared(SHOW_ENDED) === true && this.mode === "live") cx.spawn((cx) => this.loadEnded(cx));
+    });
+    if (shared(SHOW_ENDED) === true) cx.spawn((cx) => this.loadEnded(cx));
     cx.spawn(async (cx) => {
       try {
         const md = await readTextFile(`${home()}/${NAMES_FILE}`);
@@ -367,6 +442,143 @@ export default class Roster extends View {
     if (!doc) return;
     this.board = boardIndex(doc);
     cx.notify();
+  }
+
+  // terminals() has live terminals only (seen in the running app, 2026-12-22), so ended
+  // ones are asked of hc. One that has been fetched is not fetched again.
+  async loadEnded(cx) {
+    if (this.loadingEnded) return;
+    this.loadingEnded = true;
+    try {
+      const listed = await hc(["ls", "--all", "--json"]);
+      if (listed.code !== 0) throw new Error(listed.stderr.trim() || "hc ls failed");
+      const gone = JSON.parse(listed.stdout).terminals.filter((t) => t.state !== "live");
+      const seen = new Map();
+      await Promise.all(gone.map(async (row) => {
+        const key = JSON.stringify(row);
+        let full = this.endedSeen.get(key);
+        if (!full) {
+          const got = await hc(["get", row.address, "--json"]);
+          // Removed since the list was made: leave it out.
+          if (got.code !== 0) return;
+          full = JSON.parse(got.stdout);
+        }
+        seen.set(key, full.terminal ?? full);
+      }));
+      this.endedSeen = seen;
+      this.ended = [...seen.values()];
+      this.endedError = null;
+    } catch (e) {
+      this.ended = null;
+      this.endedError = String(e?.message ?? e);
+    } finally {
+      this.loadingEnded = false;
+      cx.notify();
+    }
+  }
+
+  async loadHistory(cx) {
+    if (this.reading) return;
+    this.reading = true;
+    this.historyError = null;
+    cx.notify();
+    try {
+      const got = parseScan(await exec("python3", ["-I", "-c", SCAN_PY], { timeout: 60000 }));
+      this.sessions = got.sessions;
+      this.history = { leftOut: got.leftOut, unreadable: got.unreadable };
+      this.readAt = Date.now();
+    } catch (e) {
+      this.historyError = String(e?.message ?? e);
+    } finally {
+      this.reading = false;
+      cx.notify();
+    }
+  }
+
+  setMode(mode, cx) {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    this.sel = null;
+    this.page = 0;
+    this.scroll.scroll_to_item(0);
+    if (mode === "history" && (!this.sessions || Date.now() - this.readAt > HISTORY_STALE)) cx.spawn((cx) => this.loadHistory(cx));
+    cx.notify();
+  }
+
+  // Ended terminals as rows, the latest to end first.
+  endedRows(demo) {
+    const live = new Set(terminals().filter((t) => t.state === "live").map((t) => t.address));
+    const list = demo ? sample(Date.now()).ended : (this.ended ?? []).filter((t) => !live.has(t.address));
+    const homeDir = home();
+    return list.map((t) => {
+      const r = describe(t, { names: this.names, homeDir, board: this.board });
+      r.status = "ended";
+      r.since = t.finished_ms ?? null;
+      r.waiting = "";
+      r.claude = false;
+      r.pinned = false;
+      r.ended = { reason: String(t.reason ?? ""), code: t.exit_code ?? 0, signal: t.signal ?? null, started: t.created_ms ?? null };
+      r.note = [t.labels?.where, "ended"].filter(Boolean).join(" \u00b7 ");
+      r.hay = [r.name, r.model, r.role, r.task, r.address, t.labels?.where, "ended finished"].filter(Boolean).join(" ").toLowerCase();
+      return r;
+    }).sort((x, y) => (y.since ?? 0) - (x.since ?? 0) || byAddress(x.address, y.address));
+  }
+
+  // The history page on screen: rows that match, newest first, and the counts around them.
+  historyRows(demo) {
+    const src = demo ? sample(Date.now()).history.sessions : this.sessions ?? [];
+    const open = openSessions(terminals());
+    const homeDir = home();
+    const now = Date.now();
+    const of = `${this.query}|${this.auto}`;
+    if (of !== this.pageOf) {
+      this.pageOf = of;
+      this.page = 0;
+    }
+    const terms = this.query.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = [];
+    let hidden = 0;
+    let total = 0;
+    for (const s of src) {
+      const model = s.model ? modelLabel(s.model) : "";
+      const profile = s.profile.replace(/^\./, "").replace(/^claude-/, "");
+      const folder = tilde(s.cwd, homeDir);
+      const hay = `${s.title} ${model} ${folder} ${s.branch} ${profile} ${s.agent} ${s.id}`.toLowerCase();
+      const matches = terms.every((q) => hay.includes(q));
+      if (s.auto && !this.auto) {
+        if (matches) hidden++;
+        continue;
+      }
+      total++;
+      if (matches) found.push({ s, model, profile, folder });
+    }
+    const pages = Math.max(1, Math.ceil(found.length / PAGE));
+    this.page = Math.max(0, Math.min(this.page, pages - 1));
+    const rows = found.slice(this.page * PAGE, (this.page + 1) * PAGE).map(({ s, model, profile, folder }) => {
+      const live = open.get(s.id) ?? null;
+      return {
+        address: `${s.agent}:${s.profile}:${s.id}`,
+        past: true,
+        id: s.id,
+        name: s.title || "(no title)",
+        named: Boolean(s.title),
+        agent: s.agent,
+        model,
+        profile,
+        folder,
+        branch: s.branch,
+        auto: s.auto,
+        since: s.ended || null,
+        started: s.started || null,
+        size: s.size,
+        live,
+        gone: Boolean(s.gone),
+        // Resuming a session that is open elsewhere would have two agents writing one record.
+        resume: live ? "" : historyResume(s),
+        recent: !live && now - s.ended < 10 * 60000,
+      };
+    });
+    return { rows, hidden, total, matched: found.length, pages };
   }
 
   rows() {
@@ -413,7 +625,9 @@ export default class Roster extends View {
   // is the list's next child, and showing it leaves the row just above. Expanded,
   // every row has a child after it.
   reveal(index) {
-    const at = this.expanded ? index * 2 : index;
+    // The "Ended" heading is one more child ahead of the ended rows.
+    const extra = this.liveShown !== undefined && index >= this.liveShown && this.mode === "live" ? 1 : 0;
+    const at = (this.expanded && this.mode === "live" ? index * 2 : index) + extra;
     this.scroll.scroll_to_item(at);
     if (!this.beside) this.scroll.scroll_to_item(at + 1);
   }
@@ -424,8 +638,15 @@ export default class Roster extends View {
   }
 
   // Shows the agent the way the Agents panel does: its pane, or a peek when it has none.
-  go(r) {
-    if (!r) return;
+  // A session from History goes to the terminal that has it open, else copies its Resume
+  // line. An ended terminal has nothing to go to.
+  go(r, cx) {
+    if (!r || r.ended) return;
+    if (r.past) {
+      if (r.live) this.go(this.rows().find((x) => x.address === r.live) ?? { address: r.live });
+      else if (r.resume && cx) this.copy(r, cx);
+      return;
+    }
     const overlay = props()?.overlay;
     if (overlay) closeOverlay(overlay);
     if (r.pane) run("pane.focus", { pane: r.pane });
@@ -466,7 +687,14 @@ export default class Roster extends View {
     if (k === "down" || k === "up") {
       if (n) {
         const i = this.visible.findIndex((r) => r.address === this.cur);
-        const next = i < 0 ? (k === "down" ? 0 : n - 1) : (i + (k === "down" ? 1 : n - 1)) % n;
+        // History is in pages: stepping off one goes on to the next.
+        const turn = this.mode === "history" && i >= 0 && (k === "down" ? i === n - 1 && this.page < this.pages - 1 : i === 0 && this.page > 0);
+        if (turn) {
+          this.page += k === "down" ? 1 : -1;
+          this.visible = this.historyRows().rows;
+        }
+        const count = this.visible.length;
+        const next = turn ? (k === "down" ? 0 : count - 1) : i < 0 ? (k === "down" ? 0 : n - 1) : (i + (k === "down" ? 1 : n - 1)) % n;
         this.sel = this.visible[next].address;
         this.reveal(next);
       }
@@ -477,7 +705,7 @@ export default class Roster extends View {
         this.input.set_value("");
         this.query = "";
       } else return;
-    } else if (k === "enter" && this.handle.is_focused()) this.go(this.target());
+    } else if (k === "enter" && this.handle.is_focused()) this.go(this.target(), cx);
     else if (k === "/" && this.handle.is_focused()) this.input.focus();
     else return;
     cx.stop_propagation();
@@ -498,13 +726,19 @@ export default class Roster extends View {
     const all = this.rows();
     const terms = this.query.toLowerCase().split(/\s+/).filter(Boolean);
     const matched = all.filter((r) => terms.every((q) => r.hay.includes(q)));
+    // Under the checker, with no terminals at all, sample ended rows and history are drawn too.
+    const demo = probing && !terminals().length;
+    const showEnded = shared(SHOW_ENDED) === true;
+    const ended = showEnded || demo ? this.endedRows(demo) : [];
+    const endedShown = ended.filter((r) => terms.every((q) => r.hay.includes(q)));
     // A done row that waits on the person stays. The filter does not bring hidden rows back.
     const hideDone = shared(HIDE_DONE) === true;
     const hides = (r) => hideDone && r.status === "done" && !r.waiting;
-    const shown = matched.filter((r) => !hides(r));
-    const hidden = matched.length - shown.length;
+    const liveShown = matched.filter((r) => !hides(r));
+    const hidden = matched.length - liveShown.length;
+    const shown = [...liveShown, ...endedShown];
     // A hidden row cannot stay selected: Esc and a second click would act on nothing seen.
-    if (all.some((r) => r.address === this.sel && hides(r))) this.sel = null;
+    if (this.mode === "live" && (all.some((r) => r.address === this.sel && hides(r)) || (!showEnded && ended.some((r) => r.address === this.sel)))) this.sel = null;
     const W = (this.width ?? 900) / z;
     const expanded = shared(EXPANDED) === true;
     // Beside the list only when there is room and not every row is open.
@@ -512,10 +746,13 @@ export default class Roster extends View {
     const side = beside || probing ? Math.max(340, Math.min(520, Math.round(W * 0.42))) : 0;
     const listW = beside ? W - side : W;
     const cur = shown.find((r) => r.address === this.sel) ?? (beside || probing ? shown[0] : null) ?? null;
-    this.visible = shown;
     this.beside = beside;
     this.expanded = expanded;
-    this.cur = cur?.address ?? null;
+    if (this.mode === "live") {
+      this.visible = shown;
+      this.liveShown = liveShown.length;
+      this.cur = cur?.address ?? null;
+    }
     const here = focused()?.terminal;
     const clear = "#00000000";
 
@@ -556,6 +793,8 @@ export default class Roster extends View {
     });
 
     const dot = (r) => {
+      // Ended: a square, so it is not read as any live state.
+      if (r.status === "ended") return div().size(px(6)).border(1).border_color(t.dim);
       const mark = div().size(px(7)).rounded(px(4));
       // Idle: a ring. No status reported: a faint dot.
       if (r.status === "idle") return mark.border(1.5).border_color(t.idle ?? t.dim);
@@ -593,7 +832,7 @@ export default class Roster extends View {
         dot: () => h_flex().items_center().justify_center().child(dot(r)),
         // A helper says whose it is.
         name: () => h_flex().gap(px(5)).items_center().overflow_hidden()
-          .child(div().min_w(0).truncate().font_medium().text_color(r.named ? t.foreground : t.muted).child(r.name))
+          .child(div().min_w(0).truncate().font_medium().text_color(r.named && !r.ended ? t.foreground : t.muted).child(r.name))
           .when(Boolean(r.parent), (el) => el.child(div().flex_none().text_color(t.dim).child(`of ${r.parent}`)))
           .when(Boolean(r.waiting), (el) => el.child(you(r))),
         // The model, then the name its profile claimed unless the name column already
@@ -602,7 +841,7 @@ export default class Roster extends View {
           .when(Boolean(r.model), (el) => el.child(div().min_w(0).truncate().text_color(r.modelKnown ? t.muted : t.dim).child(r.model)))
           .when(Boolean(r.persona), (el) => el.child(div().flex_none().text_color(t.foreground).child(r.persona))),
         role: () => cell(r.role, t.foreground),
-        task: () => cell(r.task, r.taskSet ? t.foreground : t.dim),
+        task: () => cell(r.task, r.taskSet && !r.ended ? t.foreground : t.dim),
         status: () => r.status === "blocked" ? cell(WORD.blocked, t.blocked).font_semibold() : cell(WORD[r.status] ?? "\u2013", t[r.status] ?? t.dim),
         age: () => cell(r.since ? ago(now - r.since) : "", t.dim).text_right(),
         addr: () => cell(r.address, t.dim).text_right(),
@@ -643,6 +882,8 @@ export default class Roster extends View {
         button("peek", "Peek", "Open it over the current tab", () => this.peek(r)),
         button("pin", r.pinned ? "Unpin" : "Pin", r.pinned ? "Take it off the top of the Agents panel" : "Keep it at the top of the Agents panel", () => run("terminal.pin", { terminal: r.address, pinned: !r.pinned })),
       ];
+      // An ended terminal has no window to go to, peek at or pin.
+      if (r.ended) all.length = 0;
       if (r.resume) all.push(button("copy", this.copied === r.address ? "Copied" : short ? "Copy resume" : "Copy resume command", short ? r.resume : "Copies the Resume line below", (cx) => this.copy(r, cx)));
       return all;
     };
@@ -659,7 +900,7 @@ export default class Roster extends View {
           .child(div().flex_none().font_semibold().text_color(t.foreground).child(r.name))
           .when(Boolean(r.model), (el) => el.child(div().min_w(0).truncate().text_color(t.muted).child(r.persona ? `${r.model} ${r.persona}` : r.model)))
           .when(r.named, (el) => el.child(div().flex_none().text_color(t.dim).child(r.address)))
-          .child(div().flex_none().text_color(t[r.status] ?? t.dim).child(r.status ? `${WORD[r.status]}${r.since ? ` for ${ago(now - r.since)}` : ""}` : "no status"))
+          .child(div().flex_none().text_color(t[r.status] ?? t.dim).child(r.ended ? `ended${r.since ? ` ${ago(now - r.since)} ago` : ""}` : r.status ? `${WORD[r.status]}${r.since ? ` for ${ago(now - r.since)}` : ""}` : "no status"))
           .when(r.pinned, (el) => el.child(div().flex_none().text_color(t.dim).child("pinned")))
           .when(Boolean(r.waiting), (el) => el.child(you(r)))))
         .child(h_flex().gap(px(6)).items_center().flex_wrap().flex_none().children(buttons(r, place, false)))
@@ -693,58 +934,77 @@ export default class Roster extends View {
       .tooltip(tip)
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        act();
+        act(cx);
         cx.notify();
       })
       .child(label);
-    const bar = h_flex()
+    const modes = () => h_flex().flex_none().gap(px(3))
+      .child(toggle("ro-mode-live", this.mode === "live", "Live", "Terminals Herdr has now", (cx) => this.setMode("live", cx)))
+      .child(toggle("ro-mode-history", this.mode === "history", "History", "Every Claude Code and Codex session on disk", (cx) => this.setMode("history", cx)));
+    const filterBar = () => h_flex()
       .h(px(26))
       .flex_none()
       .px(px(8))
       .gap(px(10))
       .items_center()
+      .child(modes())
       .child(h_flex().flex_1().min_w(0).h(px(20)).px(px(6)).items_center().rounded(px(5)).border(1).border_color(this.query ? t.accent : t.input).bg(t.surface)
-        .child(Input.new(this.input).flex_1().h_full().text_size(px(11)).text_color(t.foreground)))
-      .when(blocked > 0, (el) => el.child(div().flex_none().font_semibold().text_color(t.blocked).child(`${blocked} need${blocked === 1 ? "s" : ""} you`)))
-      .when(working > 0, (el) => el.child(div().flex_none().text_color(t.working).child(`${working} working`)))
-      .child(div().flex_none().text_color(t.dim).child(terms.length ? `${shown.length} of ${all.length}` : `${all.length} live`))
+        .child(Input.new(this.input).flex_1().h_full().text_size(px(11)).text_color(t.foreground)));
+    // In a narrow pane the counts give way, so the filter box keeps some width.
+    const roomy = W >= 760;
+    const bar = () => filterBar()
+      .when(blocked > 0 && W >= 560, (el) => el.child(div().flex_none().font_semibold().text_color(t.blocked).child(`${blocked} need${blocked === 1 ? "s" : ""} you`)))
+      .when(working > 0 && roomy, (el) => el.child(div().flex_none().text_color(t.working).child(`${working} working`)))
+      .when(roomy, (el) => el.child(div().flex_none().text_color(t.dim).child(terms.length ? `${shown.length} of ${all.length + ended.length}` : `${all.length} live${showEnded ? `, ${ended.length} ended` : ""}`)))
       .child(toggle("ro-done", hideDone, hideDone ? "Show Done" : "Hide Done",
         hideDone ? "Bring the done rows back" : "Take the done rows off the list, except any waiting on you",
         () => setShared(HIDE_DONE, !hideDone)))
+      .child(toggle("ro-ended", showEnded, showEnded ? "Hide ended" : "Show ended",
+        showEnded ? "Take the finished terminals off the list" : "Also list the finished terminals Herdr still remembers",
+        (cx) => {
+          setShared(SHOW_ENDED, !showEnded);
+          if (!showEnded) cx.spawn((cx) => this.loadEnded(cx));
+        }))
       .child(toggle("ro-expand", expanded, expanded ? "Collapse all" : "Expand all",
         expanded ? "Close the details under the rows" : "Show what every agent is doing, under its row",
         () => setShared(EXPANDED, !expanded)));
 
     // The list's children are the rows, each followed by its detail when it has one
     // under it: the whole one for the selected row, the short one when all are open.
-    let extra = 0;
-    const children = shown.flatMap((r) => {
+    let extra = endedShown.length ? px(ROW) : 0;
+    const drawn = (r) => {
       const whole = probing || (!beside && r.address === cur?.address);
       const brief = probing || (expanded && !whole);
       if (!whole && !brief) return [row(r)];
       const f = facts(r);
       extra += (whole ? px(guessFull(f)) : 0) + (brief ? px(guessShort(r, f)) : 0);
       return [row(r), ...(whole ? [full(r, "in", f)] : []), ...(brief ? [short(r, f)] : [])];
-    });
+    };
+    const heading = () => div().id("ro-ended-head").h(px(ROW)).flex_none().px(px(8)).pt(px(4)).border_t(1).border_color(t.border).text_size(px(10)).text_color(t.dim).truncate()
+      .child(`Ended (${endedShown.length}): finished terminals Herdr still remembers`);
+    const children = [...liveShown.flatMap(drawn), ...(endedShown.length ? [heading(), ...endedShown.flatMap(drawn)] : [])];
     const list = v_flex().id("ro-list").min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).children(children);
     // A popup is as tall as its rows and the details under them, up to 28 rows' worth;
     // past that the list scrolls. A pane fills what it is given.
     const tall = Math.min(shown.length * px(ROW) + extra, 28 * px(ROW));
     // The line under the list: why it is empty, or how many rows "Hide Done" has taken off it.
     const gone = `${hidden} ${terms.length ? "matching " : ""}done row${hidden === 1 ? "" : "s"} hidden`;
-    const note = !all.length ? "No live terminals."
-      : hidden ? (shown.length ? `${gone}.` : `Nothing to show: ${gone}.`)
+    const trouble = showEnded && this.endedError ? `Could not list ended terminals: ${this.endedError}`
+      : showEnded && this.ended === null && !demo ? "Listing ended terminals\u2026" : "";
+    const note = !all.length && !shown.length ? "No live terminals."
+      : hidden ? (liveShown.length ? `${gone}.` : `Nothing to show: ${gone}.`)
       : !shown.length ? "Nothing matches." : "";
     // Shown until something carries a role or a task: how one gets there.
     const hint = all.length > 0 && !all.some((r) => r.role || r.taskSet);
     const listed = (el) => el
       .child(head)
       .child(overlay ? list.h(tall) : list.flex_1())
+      .when(Boolean(trouble), (el) => el.child(div().id("ro-trouble").flex_none().px(px(8)).py(px(4)).text_color(this.endedError ? t.blocked : t.dim).child(trouble)))
       .when(Boolean(note), (el) => el.child(div().id("ro-note").flex_none().px(px(8)).py(px(6)).text_color(t.dim).child(note)))
       .when(hint, (el) => el.child(div().flex_none().px(px(8)).py(px(4)).truncate().text_size(px(10)).text_color(t.dim)
         .child('No role or task labels yet. A session sets its own: hc label "$HC_TERMINAL_ID" role=reviewer task="what it is doing"')));
 
-    const root = v_flex()
+    const root = () => v_flex()
       .id("roster")
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
@@ -757,12 +1017,145 @@ export default class Roster extends View {
       .when(Boolean(overlay), (el) => el.w_full().min_h(0).p(px(6)).bg(t.popover))
       .when(!overlay, (el) => el.size_full().min_h(0).bg(t.background))
       .text_size(px(11))
-      .text_color(t.foreground)
-      .child(bar);
-    if (!side) return listed(root);
-    // Room beside the list: the selected row's detail on the right.
-    return root.child(div().flex().flex_1().min_h(0)
+      .text_color(t.foreground);
+    const past = () => this.historyScreen({ t, px, now, W, demo, probing, overlay, cell, toggle, filterBar, root });
+    if (this.mode === "history") return past();
+    const top = root().child(bar());
+    const screen = !side ? listed(top)
+      // Room beside the list: the selected row's detail on the right.
+      : top.child(div().flex().flex_1().min_h(0)
+        .child(listed(v_flex().flex_1().min_w(0).min_h(0)))
+        .child(cur ? full(cur, "side", facts(cur)) : div().w(px(side)).flex_none().px(px(12)).py(px(10)).border_l(1).border_color(t.border).text_color(t.dim).child("Nothing to show.")));
+    return demo ? screen.child(past()) : screen;
+  }
+
+  // History mode: the same bar, rows and side panel, over sessions found on disk.
+  historyScreen({ t, px, now, W, demo, probing, overlay, cell, toggle, filterBar, root }) {
+    const view = this.historyRows(demo);
+    const shown = view.rows;
+    const beside = W >= WIDE;
+    const side = beside || probing ? Math.max(340, Math.min(520, Math.round(W * 0.42))) : 0;
+    const listW = beside ? W - side : W;
+    const cur = shown.find((r) => r.address === this.sel) ?? (beside || probing ? shown[0] : null) ?? null;
+    if (this.mode === "history") {
+      this.visible = shown;
+      this.pages = view.pages;
+      this.beside = beside;
+      this.cur = cur?.address ?? null;
+    }
+    const clear = "#00000000";
+    const col = { model: 120, folder: 150, profile: 80, age: 34 };
+    if (listW < 760) Object.assign(col, { model: 100, folder: 110 });
+    if (listW < 600) col.profile = 0;
+    if (listW < 480) col.folder = 0;
+    if (listW < 340) col.model = 0;
+    const fixed = (width, el) => el.w(px(width)).flex_none();
+    const line = (base, part) => base
+      .child(fixed(8, part.dot()))
+      .child(part.title().flex_1().min_w(0))
+      .when(col.model > 0, (el) => el.child(fixed(col.model, part.model())))
+      .when(col.folder > 0, (el) => el.child(fixed(col.folder, part.folder())))
+      .when(col.profile > 0, (el) => el.child(fixed(col.profile, part.profile())))
+      .child(fixed(col.age, part.age()));
+    const head = line(h_flex().h(px(16)).flex_none().px(px(8)).gap(px(8)).items_center().border_l(2).border_color(clear).text_size(px(9.5)), {
+      dot: () => div(),
+      title: () => cell("title"),
+      model: () => cell("model"),
+      folder: () => cell("folder"),
+      profile: () => cell("profile"),
+      age: () => cell("last").text_right(),
+    });
+    // Open in a terminal now: a filled dot. Otherwise the ended square.
+    const dot = (r) => (r.live ? div().size(px(7)).rounded(px(4)).bg(t.working) : div().size(px(6)).border(1).border_color(t.dim));
+    const row = (r) => line(
+      h_flex().id(`hi-${r.address}`).h(px(ROW)).flex_none().px(px(8)).gap(px(8)).items_center().rounded(px(4))
+        .border_l(2).border_color(clear)
+        .when(r.address === cur?.address, (el) => el.bg(t.selected))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((e, cx) => {
+          if (e?.click_count >= 2) return this.go(r, cx);
+          this.sel = !this.beside && this.sel === r.address ? null : r.address;
+          if (this.sel) this.reveal(shown.indexOf(r));
+          cx.notify();
+        }),
+      {
+        dot: () => h_flex().items_center().justify_center().child(dot(r)),
+        title: () => h_flex().gap(px(5)).items_center().overflow_hidden()
+          .child(div().min_w(0).truncate().text_color(r.named ? t.foreground : t.dim).child(r.name))
+          .when(Boolean(r.live), (el) => el.child(div().flex_none().text_color(t.working).child(`in ${r.live}`)))
+          .when(r.auto, (el) => el.child(div().flex_none().text_color(t.dim).child("automated"))),
+        model: () => cell(r.model, t.muted),
+        folder: () => cell(r.folder, t.dim),
+        profile: () => cell(r.profile, t.dim),
+        age: () => cell(r.since ? ago(now - r.since) : "", t.dim).text_right(),
+      },
+    );
+    const fields = (r) => [
+      ["Folder", r.folder ? `${r.folder}${r.branch ? `, on ${r.branch}` : ""}` : "not recorded"],
+      ["Profile", `${r.profile} (${r.agent === "codex" ? "Codex" : "Claude Code"})`],
+      ["Started", r.started ? when(r.started, now) : ""],
+      ["Last active", r.since ? when(r.since, now) : ""],
+      ["Size", r.size >= 1048576 ? `${(r.size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(r.size / 1024))} KB`],
+      ["Session", r.id],
+      ["Resume", r.resume || (r.live ? "" : `No resume line: ${r.gone ? "its folder no longer exists" : "the folder it was filed under is not recorded"}`)],
+    ].filter(([, value]) => value);
+    const detail = (r, place) => {
+      const box = v_flex().id(`${place}-${r.address}`).gap(px(5)).text_size(px(11)).line_height(`${px(15)}px`);
+      const framed = place === "side"
+        ? box.w(px(side)).flex_none().min_h(0).px(px(12)).py(px(10)).border_l(1).border_color(t.border).overflow_y_scrollbar()
+        : box.flex_none().ml(px(26)).mr(px(8)).mb(px(4)).px(px(10)).py(px(8)).rounded(px(6)).border(1).border_color(t.border).bg(t.surface);
+      const button = (id, label, tip, act) => toggle(`${place}-${id}-${r.address}`, false, label, tip, act);
+      return framed
+        .child(div().w_full().flex_none().whitespace_normal().font_semibold().text_color(t.foreground).child(r.name))
+        .child(div().flex_none().text_color(r.live ? t.working : t.muted).child([r.model, r.live ? `running in ${r.live}` : "not open in any terminal here"].filter(Boolean).join(", ")))
+        .when(r.recent, (el) => el.child(div().w_full().flex_none().whitespace_normal().text_color(t.blocked).child("Written to in the last ten minutes: it may still be running somewhere.")))
+        .child(h_flex().gap(px(6)).items_center().flex_wrap().flex_none().children([
+          ...(r.live ? [button("go", "Go to", "Show the terminal that has it open", () => this.go(r))] : []),
+          ...(r.resume ? [button("copy", this.copied === r.address ? "Copied" : "Copy resume command", "Copies the Resume line below (Enter, or a double click on its row)", (cx) => this.copy(r, cx))] : []),
+        ]))
+        .children(fields(r).map(([label, value]) => h_flex().items_start().gap(px(8)).flex_none()
+          .child(div().w(px(76)).flex_none().text_color(t.dim).child(label))
+          .child(div().flex_1().min_w(0).whitespace_normal().text_color(label === "Resume" ? t.muted : t.foreground).child(value))));
+    };
+    const children = shown.flatMap((r) => (probing || (!beside && r.address === cur?.address) ? [row(r), detail(r, "in")] : [row(r)]));
+    const list = v_flex().id("ro-history").min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).children(children);
+    const under = !beside && cur ? 14 * 18 : 0;
+    const tall = Math.min(shown.length * px(ROW) + px(under), 28 * px(ROW));
+    const first = this.page * PAGE;
+    const range = view.matched ? `${first + 1}\u2013${first + shown.length} of ${view.matched}` : "";
+    const note = this.historyError ? `Could not read the session folders: ${this.historyError}`
+      : !this.sessions && !demo ? "Reading the session folders\u2026"
+      : !view.total && !view.hidden ? "No sessions found."
+      : !view.matched ? (view.hidden ? "Nothing matches outside the automated runs." : "Nothing matches.") : "";
+    const { leftOut, unreadable } = demo ? sample(now).history : this.history;
+    const asides = [
+      view.hidden ? `${view.hidden} automated run${view.hidden === 1 ? "" : "s"} hidden` : "",
+      leftOut ? `${leftOut} older left out` : "",
+      unreadable ? `${unreadable} file${unreadable === 1 ? "" : "s"} unreadable` : "",
+    ].filter(Boolean).join(" \u00b7 ");
+    const step = (by) => () => {
+      this.page += by;
+      this.sel = null;
+      this.scroll.scroll_to_item(0);
+    };
+    const foot = h_flex().h(px(22)).flex_none().px(px(8)).gap(px(8)).items_center().text_size(px(10)).text_color(t.dim)
+      .child(div().flex_1().min_w(0).truncate().child([range, asides].filter(Boolean).join(" \u00b7 ")))
+      .when(this.page > 0, (el) => el.child(toggle("ro-newer", false, "\u2039 Newer", "The page before", step(-1))))
+      .when(this.page < view.pages - 1, (el) => el.child(toggle("ro-older", false, "Older \u203a", "The next page", step(1))));
+    const listed = (el) => el
+      .child(head)
+      .child(overlay ? list.h(tall) : list.flex_1())
+      .when(Boolean(note), (el) => el.child(div().id("ro-note").flex_none().px(px(8)).py(px(6)).text_color(this.historyError ? t.blocked : t.dim).child(note)))
+      .child(foot);
+    const bar = filterBar()
+      .when(W >= 560, (el) => el.child(div().flex_none().text_color(t.dim).child(`${view.total} sessions`)))
+      .child(toggle("ro-auto", this.auto, "Automated", this.auto ? "Hide headless and subagent runs" : "Also list headless and subagent runs", () => { this.auto = !this.auto; }))
+      .child(toggle("ro-refresh", false, this.reading ? "Reading\u2026" : "Refresh", "Read the session folders again", (cx) => cx.spawn((cx) => this.loadHistory(cx))));
+    const top = root().child(bar);
+    if (!side) return listed(top);
+    return top.child(div().flex().flex_1().min_h(0)
       .child(listed(v_flex().flex_1().min_w(0).min_h(0)))
-      .child(cur ? full(cur, "side", facts(cur)) : div().w(px(side)).flex_none().px(px(12)).py(px(10)).border_l(1).border_color(t.border).text_color(t.dim).child("Nothing to show.")));
+      .child(cur ? detail(cur, "side") : div().w(px(side)).flex_none().px(px(12)).py(px(10)).border_l(1).border_color(t.border).text_color(t.dim).child("Nothing to show.")));
   }
 }

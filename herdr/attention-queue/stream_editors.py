@@ -223,8 +223,30 @@ def resolve(db,sid,actor,offer_id,action,q):
         return status(db,r)
 
 
+def retire_ask(db,a,q,home):
+    """Append a withdrawal attributed to the current editor, not the original filer."""
+    reason=q.line(a.reason,"why this question is moot",1200)
+    with _write(db):
+        r=q.get(db,a.stream)
+        _check(is_editor(db,r,a.actor),"Only this stream's verified current editor can retire its ask")
+        _check(any(x["id"]==a.ask for x in r["asks"]),"Unknown ask on this workstream")
+        trail=list(db.execute("SELECT * FROM events WHERE stream=? AND ask=? ORDER BY id",(a.stream,a.ask)))
+        status=q.ask_status(trail,a.ask)
+        if status=="withdrawn":
+            last=next(e for e in reversed(trail) if e["kind"]=="withdraw" and e["delivery"]!="unrouted")
+            return dict(message="Already withdrawn; nothing changed.",id=last["id"],status=status)
+        _check(status in ("open","clarifying","awaiting_monitor"),"This ask is already answered; its history stays unchanged")
+        sha=q.digest(a.source,home)
+        eid=q.event(db,a.stream,"withdraw",f"Retired as moot, not answered: {reason} · ~/{a.source} · SHA-256 {sha}",
+                    a.ask,a.actor)
+        return dict(message="Ask withdrawn as moot; stream, mail and approvals unchanged.",id=eid,status="withdrawn")
+
+
 def parsers(sub):
     ops=sub.add_parser("editor").add_subparsers(dest="editor_op",required=True)
+    p=ops.add_parser("retire-ask",help="Withdraw one moot question, leaving the original ask and mail in history")
+    p.add_argument("stream");p.add_argument("ask");p.add_argument("reason")
+    p.add_argument("--as",dest="actor",required=True);p.add_argument("--source",required=True)
     p=ops.add_parser("reassign",help="Move editorial responsibility (not mail) between registered agents")
     p.add_argument("streams",nargs="+"); p.add_argument("--from",dest="previous",required=True)
     p.add_argument("--to",dest="successor",required=True); p.add_argument("--as",dest="actor",required=True)
@@ -243,6 +265,7 @@ def parsers(sub):
 
 def run(db,args,q,home=None):
     op=args.editor_op
+    if op=="retire-ask": return retire_ask(db,args,q,home or q.HOME)
     if op=="reassign": return reassign(db,args,q)
     sid=args.stream
     if op=="show":

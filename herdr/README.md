@@ -8,7 +8,9 @@ Roster reads agent-board's sessions file when there is one.
   name, model, role, task, status and address. It sorts sessions that need you
   first and shows a detail view for the selected one. The detail uses the
   board's filing for that session from `~/.local/share/agent-board/sessions.json`,
-  so it's the Sessions page's live half inside Herdr. Read-only.
+  so it's the Sessions page's live half inside Herdr. It can also list ended
+  terminals, and its History mode lists sessions on disk with a resume line.
+  Read-only.
 - **Tickets** (`agent-tickets/`): the Jira tickets assigned to you, with key,
   best-effort PR, status and "needs you". It reads a snapshot file that a
   session writes with read-only Jira access, and it never calls Jira itself.
@@ -109,7 +111,7 @@ own shell functions.
 ## Tests
 
 ```sh
-node --test herdr/tests/mods.test.mjs herdr/tests/roster.test.mjs herdr/tests/scan.test.mjs herdr/library/tests/parse.test.mjs
+node --test herdr/tests/*.test.mjs herdr/library/tests/parse.test.mjs
 cd herdr/attention-queue && /usr/bin/python3 -B -m unittest -q
 sh qa/native-check.sh && node --experimental-vm-modules qa/behavior.mjs
 ```

@@ -1,4 +1,5 @@
 import hashlib
+import argparse
 import json
 from pathlib import Path
 import tempfile
@@ -30,6 +31,47 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(self.db.close)
     def row(self, now=None):
         return q.view(self.db,self.home,now)["streams"][0]
+
+    def test_editor_retires_moot_question_without_answering_or_discarding_mail(self):
+        parser=argparse.ArgumentParser();q.stream_editors.parsers(parser.add_subparsers(dest="cmd"))
+        def run(*argv):
+            return q.stream_editors.run(self.db,parser.parse_args(["editor",*argv]),q,self.home)
+        def retire(actor="next",aid="clearance",src="wt/evidence.md"):
+            return run("retire-ask","speech",aid,"The proposed run is no longer a decision.","--as",actor,"--source",src)
+        with self.db:
+            r=q.get(self.db,"speech");r["origin"]="tester";q.put(self.db,r)
+            for i,slug in enumerate(("tester","next")):
+                t=q.routing._Target("t"+str(i+1),100+i,10+i,20+i,30+i,"birth","codex")
+                self.db.execute("INSERT INTO aq_recipient_routes VALUES(?,?,?,?,?,?,?,?,?,?)",(slug,*t,"pty",""))
+        mail=self.respond(text="Please explain the old question")["id"]
+        self.source.write_text("A reviewed external decision supersedes this question.")
+        with patch.object(q.routing,"can_receive",side_effect=lambda db,slug:slug=="next"), \
+             patch.object(q.routing,"notify_route",side_effect=AssertionError("retirement must not wake")):
+            with self.assertRaisesRegex(ValueError,"current editor"): retire()
+            run("reassign","speech","--from","tester","--to","next","--as","next","--reason","Took over this shift")
+            with self.assertRaisesRegex(ValueError,"Unknown ask"): retire(aid="wrong")
+            with self.assertRaises(OSError): retire(src="wt/missing.md")
+            before=[tuple(x) for x in self.db.execute("SELECT * FROM events ORDER BY id")]
+            receipt=retire(); self.assertEqual(retire()["id"],receipt["id"])
+            after=[tuple(x) for x in self.db.execute("SELECT * FROM events ORDER BY id")]
+            self.assertEqual(after[:-1],before);self.assertEqual(q.get(self.db,"speech"),r)
+            e=self.db.execute("SELECT * FROM events WHERE id=?",(receipt["id"],)).fetchone()
+            self.assertEqual((e["kind"],e["origin"],e["ask"]),("withdraw","next","clearance"))
+            self.assertIn(q.digest("wt/evidence.md",self.home),e["text"])
+            self.assertEqual(self.row()["asks"][0]["status"],"withdrawn")
+            self.assertEqual([m["id"] for m in q.monitor.pending(self.db)["items"]],[mail])
+            self.assertFalse(self.db.execute("SELECT 1 FROM events WHERE kind='decision_answer'").fetchone())
+
+    def test_editor_cannot_replace_an_answer_with_retirement(self):
+        with self.db:
+            r=q.get(self.db,"speech");r["origin"]="tester";q.put(self.db,r)
+            t=q.routing._Target("t1",100,10,20,30,"birth","codex")
+            self.db.execute("INSERT INTO aq_recipient_routes VALUES(?,?,?,?,?,?,?,?,?,?)",("tester",*t,"pty",""))
+            q.event(self.db,"speech","decision_answer","Recorded decision","clearance","monitor")
+        a=SimpleNamespace(stream="speech",ask="clearance",actor="tester",source="wt/evidence.md",reason="Moot")
+        with patch.object(q.routing,"can_receive",return_value=True), self.assertRaisesRegex(ValueError,"already answered"):
+            q.stream_editors.retire_ask(self.db,a,q,self.home)
+        self.assertEqual(self.row()["asks"][0]["status"],"answered")
     def respond(self,kind="reply",aid="clearance",text="Not this week"):
         return q.send(self.db,kind,"speech",aid,text,self.home)
     def start_monitor(self):
