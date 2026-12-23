@@ -344,3 +344,16 @@ test("roots: a link into a folder that cannot be searched does not stop the read
     chmodSync(join(home, "locked"), 0o755);
   }
 });
+
+test("resume: a relative folder gets no line, even when it exists where the scan runs", async () => {
+  const home = fixture();
+  // "." exists under any working directory, so the scan finds it "there".
+  rollout(home, ".codex", 50, { cwd: ".", day: 28 });
+  claude(home, ".claude-work", 51, { cwd: ".", day: 27 });
+  const r = roster(home);
+  await r.open();
+  assert.deepEqual(r.view.visible.slice(0, 2).map((x) => [x.id, x.resume]), [[id(50), ""], [id(51), ""]]);
+  const d = r.draw();
+  assert.match(textOf(d), /its recorded folder isn't an absolute path/);
+  assert.equal(find(d, `side-copy-${r.view.visible[0].address}`), null);
+});
