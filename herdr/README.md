@@ -47,14 +47,19 @@ popup, beside the current pane, or in its own tab. Herdr writes `gpui-kit.d.ts`
 into a mod folder for editor types. It's generated, so this folder ignores it.
 The snapshot recipe for Tickets is in `agent-tickets/README.md`.
 
-Tasks & Asks has its own installer, which only touches its own mod folder:
+Tasks & Asks has its own installer, which only touches its own mod folder. It
+stops if the mods folder doesn't exist yet:
 
 ```sh
+mkdir -p ~/.config/herdr-app/mods
 /usr/bin/python3 herdr/attention-queue/install.py
 ```
 
 It expects the Herdr app's CLI at `~/.local/bin/herdr-app`, and `hc` in
-`~/.local/bin` (where Herdr's installer puts it) or on your `PATH`. `attention-queue/README.md`, `WORKFLOW.md`, `MONITOR-GUIDANCE.md` and
+`~/.local/bin`, where Herdr's installer puts it. If your `hc` lives somewhere
+else, that folder has to be on the `PATH` of both Herdr and the agents it starts:
+each helper call looks `hc` up again, and a spawned agent that can't find it
+stops before it claims anything. `attention-queue/README.md`, `WORKFLOW.md`, `MONITOR-GUIDANCE.md` and
 `MONITOR-API.md` cover filing, the monitor and the command contracts. Evidence
 for a workstream has to be a Markdown file under `~/wt`, the same folder the
 Library reads reports from.

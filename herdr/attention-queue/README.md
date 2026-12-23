@@ -18,7 +18,7 @@ Every claim has a human-readable source under `~/wt`, a reviewer, the time of th
 
 The first run imports `seed.json` **once** (it ships empty, so you start with no workstreams); after that the authoritative queue is `~/.local/share/herdr-attention-queue/queue.sqlite3`. New work, dated plans, asks, replies and acknowledgments persist across pane and app restarts. The checking-only UI fixture is synthetic; it is not a fallback in the real pane.
 
-There is a second guard: a newer sibling `REVIEW.md`, `SECOND-READ.md`, `STATUS.md`, `REPORT.md` or `RESULT.md` invalidates the claim even if its named source never changed. It catches a real kind of race: a worker reports a decision, then a separate pre-push review finds a technical blocker. The old question is withdrawn, **not answered**, and nothing is authorized. This is bounded local evidence, not an exhaustive search for contradicting facts.
+There is a second guard: a newer sibling `REVIEW.md`, `SECOND-READ.md`, `STATUS.md`, `REPORT.md` or `RESULT.md` invalidates the claim even if its named source never changed. It catches a real kind of race: a worker reports a decision, then a separate pre-push review finds a technical blocker. The guard only marks the claim for a recheck; the ask stays open. If the question is now obsolete, its filer withdraws it explicitly (`aq withdraw`), so it is closed **without an answer** and doesn't come back as open when the review is renewed. Nothing is authorized either way. This is bounded local evidence, not an exhaustive search for contradicting facts.
 
 ## For agents: file a workstream or carry a request forward
 
@@ -77,6 +77,7 @@ The inbox's `origin` is the recipient mailbox, **not a signature by you**. The U
 ## Install, check, remove
 
 ```sh
+mkdir -p ~/.config/herdr-app/mods   # the installer stops if it's missing
 cd herdr/attention-queue
 /usr/bin/python3 -B -m unittest -q
 sh qa/native-check.sh
